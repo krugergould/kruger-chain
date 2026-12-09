@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "GolfAura adapter for kruger-chain. ESM so the same files run on Cloudflare Workers and Node; the repo root stays CommonJS."
+}
