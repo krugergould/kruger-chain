@@ -223,6 +223,42 @@ test('F13: separate processes racing to reclaim one stale lock: exactly one wins
   } finally { rm(dir); }
 });
 
+test('F13: 3 processes x 30 rounds racing one stale lock each: never more than one OPEN per round, never zero', async () => {
+  const ROUNDS = 30;
+  const dirs = Array.from({ length: ROUNDS }, tmp);
+  try {
+    const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))']);
+    for (const d of dirs) fs.writeFileSync(path.join(d, 'lock'), lockInfo({ pid: Number(dead.stdout.toString()) }));
+    const code = `
+      const { FileStore } = require(${JSON.stringify(path.resolve(__dirname, '../src/store'))});
+      const dirs = ${JSON.stringify(dirs)}; const t0 = Number(process.argv[1]); const held = [];
+      dirs.forEach((d, r) => {
+        while (Date.now() < t0 + r * 40) {} // all processes start every round together
+        try { held.push(new FileStore(d).open()); console.log(r + ':OPEN'); } catch (e) { console.log(r + ':' + e.code); }
+      });
+      process.stdin.resume(); // stay alive (and keep every lock live) until the parent has all results`;
+    const t0 = Date.now() + 500;
+    const kids = [];
+    let done = 0;
+    const outs = await Promise.all([0, 1, 2].map(() => new Promise((resolve) => {
+      const c = spawn(process.execPath, ['-e', code, String(t0)], { stdio: ['pipe', 'pipe', 'inherit'] });
+      kids.push(c);
+      let o = '';
+      c.stdout.on('data', (d) => {
+        o += d;
+        if (o.trim().split('\n').length === ROUNDS) { done++; if (done === 3) kids.forEach((k) => k.stdin.end()); }
+      });
+      c.on('close', () => resolve(o.trim().split('\n')));
+    })));
+    for (let r = 0; r < ROUNDS; r++) {
+      const res = outs.map((o) => o.find((l) => l.startsWith(`${r}:`)));
+      assert.strictEqual(res.filter((x) => x === `${r}:OPEN`).length, 1, `round ${r}: ${res.join(',')}`);
+      assert.strictEqual(res.filter((x) => x === `${r}:STORE_LOCKED`).length, 2, `round ${r}: ${res.join(',')}`);
+      assert.deepStrictEqual(lockFiles(dirs[r]), ['lock'], `round ${r}: leftover guard/temp files`);
+    }
+  } finally { dirs.forEach(rm); }
+});
+
 // ---------------------------------------------------------------------------------------------------------------------
 // O_NOFOLLOW
 const canSymlink = (() => { const d = tmp(); try { fs.symlinkSync(d, path.join(d, 'x')); return true; } catch { return false; } finally { rm(d); } })();

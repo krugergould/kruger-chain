@@ -94,6 +94,45 @@ function lockIsLive(info) {
   return true;
 }
 
+const GUARD_STALE_MS = 10000;
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+/** Sleeps without spinning the CPU (Atomics.wait on a private SharedArrayBuffer always times out). */
+function sleepMs(ms) { Atomics.wait(sleepBuf, 0, 0, ms); }
+const backoff = () => sleepMs(1 + Math.floor(Math.random() * 5));
+
+/** Writes a complete file (mode 0600, fsync) under a unique temp name in dir and returns its path. */
+function writeTemp(dir, label, content) {
+  const p = path.join(dir, `.${label}-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+  const fd = fs.openSync(p, C.O_WRONLY | C.O_CREAT | C.O_EXCL | NOFOLLOW, 0o600);
+  try {
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return p;
+}
+
+/** Atomic publish: hard-links the fully written temp file to target. true if we created it, false on EEXIST. */
+function linkInto(tmp, target) {
+  try { fs.linkSync(tmp, target); return true; } catch (e) { if (e.code === 'EEXIST') return false; throw e; }
+}
+
+function readOrNull(file) {
+  try { return readFileNoFollow(file); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+}
+
+/** A reclaim guard is stale if its holder is dead on this host (or is this process, which never holds one between calls) or it is older than 10 s. */
+function guardIsStale(raw, file) {
+  let g = null;
+  try { g = JSON.parse(raw); } catch { /* unparsable */ }
+  if (g && typeof g === 'object' && Number.isInteger(g.pid) && typeof g.host === 'string' && typeof g.t === 'number') {
+    if (Date.now() - g.t > GUARD_STALE_MS) return true;
+    return g.host === os.hostname() && (g.pid === process.pid || !pidAlive(g.pid));
+  }
+  try { return Date.now() - fs.lstatSync(file).mtimeMs > GUARD_STALE_MS; } catch { return false; } // cannot happen for an atomically published guard; age decides
+}
+
 class FileStore {
   constructor(dir) {
     if (typeof dir !== 'string' || dir.length === 0) throw new TypeError('FileStore: dir must be a non-empty string');
@@ -112,55 +151,90 @@ class FileStore {
    * The lock file is JSON { pid, nonce, startedAt, host }. A lock is LIVE only if its pid is alive AND the host matches
    * os.hostname() AND (pid !== process.pid OR its nonce belongs to a FileStore instance of this process that still holds it).
    * So a lock naming our own pid with an unknown nonce (a previous incarnation, e.g. node is PID 1 in every container) is stale.
-   * Stale locks are reclaimed atomically: rename to a unique tombstone (only one racer's rename succeeds), then create the new
-   * lock with O_EXCL; whoever loses re-reads. If a rename displaced a FRESH lock (it appeared between our read and our rename)
-   * it is linked back and we re-check. Limits: a reused pid on the same host looks live (remove the lock by hand).
+   *
+   * Acquisition: the lock content is written in full to a unique temp file (0600, fsync) and published with
+   * fs.linkSync(tmp, lock), which is atomic and fails with EEXIST if the lock exists; readers therefore never see an empty or
+   * partial lock. A lock file that could be live is never renamed or deleted.
+   *
+   * Reclaiming a STALE lock is serialised through a guard file `lock.reclaim`, acquired the same way (full-content temp +
+   * linkSync, content { pid, nonce, host, t }). Holding the guard we re-read the lock: absent -> just try to link; changed or
+   * live -> back off / STORE_LOCKED; byte-identical to what we judged stale -> unlink it and immediately link our own. If that
+   * link hits EEXIST a non-reclaiming opener took the absent name first; we release the guard and loop, and the next pass
+   * sees a live lock. The guard is released in a finally, only if it still carries our nonce. A guard is stale if its holder is
+   * dead on this host or it is older than 10 s; it is removed with the same re-read-then-unlink discipline.
+   *
+   * RESIDUAL LIMITS (honest): (1) If a process crashes while holding the guard AND two others race to reclaim that stale guard
+   * AND a third races on the lock, guard exclusion can be violated for that instant: one remover can unlink the guard the other
+   * just re-created (unlink cannot be made conditional on content). Even then the final linkSync of the lock is still atomic,
+   * so acquisition by link never yields two holders of an EXISTING live lock; the only exposure is two reclaimers both
+   * unlinking a stale lock around one another's fresh link in that window. (2) A reused pid on the same host looks live
+   * (remove the lock by hand). (3) A crash between creating and unlinking a temp file can leave a `.lock-tmp-*` file; harmless.
    */
   open() {
     if (this._locked) return this;
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const host = os.hostname();
-    for (let attempt = 0; attempt < 10; attempt++) {
-      let fd;
-      try {
-        fd = fs.openSync(this.lockPath, C.O_WRONLY | C.O_CREAT | C.O_EXCL | NOFOLLOW, 0o600);
-      } catch (e) {
-        if (e.code !== 'EEXIST') throw e;
-        let raw;
-        try { raw = readFileNoFollow(this.lockPath); } catch (e2) { if (e2.code === 'ENOENT') continue; throw e2; }
+    const tmp = writeTemp(this.dir, 'lock', JSON.stringify({ pid: process.pid, nonce: this.nonce, startedAt: new Date().toISOString(), host }));
+    let got = false;
+    try {
+      for (let attempt = 0; attempt < 200 && !got; attempt++) {
+        if (attempt > 0) backoff();
+        if (linkInto(tmp, this.lockPath)) { got = true; break; }
+        const raw = readOrNull(this.lockPath);
+        if (raw === null) continue; // released meanwhile
         const info = parseLock(raw);
         if (info === null) {
           throw storeError('STORE_LOCKED', `store lock file ${this.lockPath} is unreadable; remove it manually once you are sure no other process is using ${this.dir}`);
         }
         if (lockIsLive(info)) throw storeError('STORE_LOCKED', `store ${this.dir} is locked by live process ${info.pid}`, { pid: info.pid });
-        const tomb = `${this.lockPath}.stale-${process.pid}-${this.nonce.slice(0, 8)}-${crypto.randomBytes(4).toString('hex')}`;
-        try {
-          fs.renameSync(this.lockPath, tomb);
-        } catch (e3) {
-          if (e3.code === 'ENOENT') continue; // another racer reclaimed it first
-          throw e3;
-        }
-        let moved = null;
-        try { moved = readFileNoFollow(tomb); } catch { /* unreadable tombstone: treat as displaced */ }
-        if (moved !== raw) { try { fs.linkSync(tomb, this.lockPath); } catch { /* someone else took the name; the loop re-checks */ } }
-        try { fs.unlinkSync(tomb); } catch { /* best effort */ }
-        continue;
+        got = this._reclaim(tmp, raw, host);
       }
-      try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, nonce: this.nonce, startedAt: new Date().toISOString(), host }));
-        fs.fsyncSync(fd);
-      } catch (e) {
-        try { fs.closeSync(fd); } catch { /* ignore */ }
-        try { fs.unlinkSync(this.lockPath); } catch { /* ignore */ }
-        throw e;
-      }
-      fs.closeSync(fd);
-      this._locked = true;
-      activeNonces.add(this.nonce);
-      fsyncDir(this.dir);
-      return this;
+    } finally {
+      try { fs.unlinkSync(tmp); } catch { /* best effort */ }
     }
-    throw storeError('STORE_LOCKED', `could not acquire store lock in ${this.dir}`);
+    if (!got) throw storeError('STORE_LOCKED', `could not acquire store lock in ${this.dir}`);
+    this._locked = true;
+    activeNonces.add(this.nonce);
+    fsyncDir(this.dir);
+    return this;
+  }
+
+  /** Under the reclaim guard: takes the lock if it is absent or still byte-identical to the stale `judged` content. true if acquired. */
+  _reclaim(tmp, judged, host) {
+    const guardPath = `${this.lockPath}.reclaim`;
+    const gnonce = crypto.randomBytes(16).toString('hex');
+    const gtmp = writeTemp(this.dir, 'guard', JSON.stringify({ pid: process.pid, nonce: gnonce, host, t: Date.now() }));
+    let held = false;
+    try {
+      const deadline = Date.now() + 3000;
+      while (!held) {
+        if (linkInto(gtmp, guardPath)) { held = true; break; }
+        const graw = readOrNull(guardPath);
+        if (graw !== null && guardIsStale(graw, guardPath)) {
+          if (readOrNull(guardPath) === graw) { try { fs.unlinkSync(guardPath); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+          continue; // retry the link at once
+        }
+        if (Date.now() > deadline) return false; // outer loop retries / gives up
+        backoff();
+      }
+      const cur = readOrNull(this.lockPath);
+      if (cur !== null) {
+        const info = parseLock(cur);
+        if (info === null) throw storeError('STORE_LOCKED', `store lock file ${this.lockPath} is unreadable; remove it manually once you are sure no other process is using ${this.dir}`);
+        if (lockIsLive(info)) throw storeError('STORE_LOCKED', `store ${this.dir} is locked by live process ${info.pid}`, { pid: info.pid });
+        if (cur !== judged) return false; // changed under us (and is stale again): re-judge on the next pass
+        try { fs.unlinkSync(this.lockPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      }
+      return linkInto(tmp, this.lockPath); // false: someone took the absent name; next pass sees it live
+    } finally {
+      try { fs.unlinkSync(gtmp); } catch { /* best effort */ }
+      if (held) {
+        try {
+          const g = JSON.parse(readFileNoFollow(guardPath));
+          if (g && g.nonce === gnonce) fs.unlinkSync(guardPath);
+        } catch { /* already gone */ }
+      }
+    }
   }
 
   _requireOpen() {
