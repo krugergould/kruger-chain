@@ -276,7 +276,7 @@ test('verify-proof: unanchored without a checkpoint, anchored with one, wrong ch
   assert.strictEqual(anchored.json.valid, true);
 
   // wrong checkpoint hash
-  fs.writeFileSync(cpFile, JSON.stringify({ ...ledger.checkpoint(), hash: 'a'.repeat(64) }));
+  fs.writeFileSync(cpFile, JSON.stringify({ ...ledger.checkpoint(), ledger: ledger.id, hash: 'a'.repeat(64) }));
   const mm = run(['verify-proof', '--proof', pf, '--checkpoint', cpFile]);
   assert.strictEqual(mm.status, 2);
   assert.strictEqual(mm.json.anchored, false);
@@ -285,7 +285,7 @@ test('verify-proof: unanchored without a checkpoint, anchored with one, wrong ch
   // proof for an older block than the checkpoint pins: valid but NOT anchored, exit 2
   const early = path.join(dir, 'early.json');
   fs.writeFileSync(early, JSON.stringify(ledger.proof(ids[0])));
-  fs.writeFileSync(cpFile, JSON.stringify(ledger.checkpoint()));
+  fs.writeFileSync(cpFile, JSON.stringify({ ...ledger.checkpoint(), ledger: ledger.id }));
   const older = run(['verify-proof', '--proof', early, '--checkpoint', cpFile]);
   assert.strictEqual(older.status, 2);
   assert.strictEqual(older.json.valid, true);
@@ -307,7 +307,7 @@ test('verify-proof: forged proof (fake merkleRoot + real blockHash) is rejected 
   const pf = path.join(dir, 'forged.json');
   const cpFile = path.join(dir, 'cp.json');
   fs.writeFileSync(pf, JSON.stringify(forged));
-  fs.writeFileSync(cpFile, JSON.stringify(ledger.checkpoint()));
+  fs.writeFileSync(cpFile, JSON.stringify({ ...ledger.checkpoint(), ledger: ledger.id }));
   const r = run(['verify-proof', '--proof', pf, '--checkpoint', cpFile]);
   assert.strictEqual(r.status, 2, r.stdout);
   assert.strictEqual(r.json.anchored, false);
@@ -491,7 +491,7 @@ test('unknown flags, unknown commands, positionals and missing options are error
 test('--help works for every command and exits 0', () => {
   const top = run(['--help']);
   assert.strictEqual(top.status, 0);
-  for (const c of ['keygen', 'append', 'serve', 'seal', 'verify', 'proof', 'verify-proof', 'checkpoint', 'decrypt']) {
+  for (const c of ['keygen', 'append', 'serve', 'seal', 'verify', 'proof', 'verify-proof', 'checkpoint', 'decrypt', 'audit', 'entry', 'hash-entry', 'actor', 'init', 'status', 'backup']) {
     assert.match(top.stdout, new RegExp(`\\b${c}\\b`));
     const h = run([c, '--help']);
     assert.strictEqual(h.status, 0, c);
@@ -527,6 +527,9 @@ test('end to end: serve + append --server + seal + proof + verify-proof + verify
   const dir = tmp();
   const dataDir = path.join(dir, 'data');
   const { ks, actor } = keygen(dir);
+  // a first run needs `init` (serve refuses a missing data dir so a typo cannot start a fresh ledger)
+  const init = run(['init', '--data-dir', dataDir]);
+  assert.strictEqual(init.status, 0, init.stderr);
   // allowlist via KRUGER_ALLOWED_ACTORS (the env alternative to --allow)
   const server = spawn(process.execPath, [BIN, 'serve', '--data-dir', dataDir, '--port', '0', '--rate-ip', '1000', '--rate-actor', '1000', '--rate-global', '5000'], {
     env: childEnv({ KRUGER_ADMIN_TOKEN: TOKEN, KRUGER_ALLOWED_ACTORS: actor }),
@@ -601,4 +604,498 @@ test('end to end: serve + append --server + seal + proof + verify-proof + verify
   } finally {
     if (server.exitCode === null) server.kill('SIGKILL');
   }
+});
+
+// ================================================================ verification layer: coverage, audit, signed checkpoints
+const http = require('node:http');
+const fx = require('./fixtures');
+
+function fixtureDir(blocks = 4) {
+  const dir = tmp();
+  const c = fx.makeChain({ blocks });
+  const dataDir = fx.writeDataDir(path.join(dir, 'data'), c.ledger);
+  const cpFile = (index, name = `cp${index}.json`, over = {}) => {
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, JSON.stringify({ ...fx.cpAt(c.ledger, index), ...over }));
+    return f;
+  };
+  const jf = (name, obj) => { const f = path.join(dir, name); fs.writeFileSync(f, JSON.stringify(obj)); return f; };
+  return { dir, dataDir, cpFile, jf, ...c };
+}
+
+test('verify --checkpoint states coverage: partial warns about unprotected blocks, full does not, --require-head enforces it', () => {
+  const f = fixtureDir(4);
+  const part = run(['verify', '--data-dir', f.dataDir, '--checkpoint', f.cpFile(2)]);
+  assert.strictEqual(part.status, 0, part.stderr);
+  assert.strictEqual(part.json.valid, true); // existing fields keep their meaning
+  assert.strictEqual(part.json.checkpointChecked, true);
+  assert.strictEqual(part.json.checkpointIndex, 2);
+  assert.strictEqual(part.json.headIndex, 4);
+  assert.strictEqual(part.json.blocksAfterCheckpoint, 2);
+  assert.strictEqual(part.json.coverage, 'partial');
+  assert.match(part.json.summary, /2 block\(s\) after the checkpoint are not protected by it/);
+  assert.match(part.stderr, /2 block\(s\) after the checkpoint are not protected by it/);
+  assert.strictEqual(part.json.ledger, f.ledger.id);
+
+  const strict = run(['verify', '--data-dir', f.dataDir, '--checkpoint', f.cpFile(2), '--require-head']);
+  assert.strictEqual(strict.status, 2);
+  assert.ok(strict.json.errors.some((e) => e.code === 'CHECKPOINT_NOT_HEAD'));
+  assert.strictEqual(strict.json.valid, false);
+
+  const full = run(['verify', '--data-dir', f.dataDir, '--checkpoint', f.cpFile(4), '--require-head']);
+  assert.strictEqual(full.status, 0, full.stderr);
+  assert.strictEqual(full.json.coverage, 'full');
+  assert.strictEqual(full.json.blocksAfterCheckpoint, 0);
+  assert.doesNotMatch(full.stderr, /not protected/);
+});
+
+test('verify without a checkpoint reports ledger and head and says only internal consistency was checked', () => {
+  const f = fixtureDir(3);
+  const r = run(['verify', '--data-dir', f.dataDir]);
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.json.ledger, f.ledger.id);
+  assert.strictEqual(r.json.head.hash, f.ledger.head.hash);
+  assert.strictEqual(r.json.coverage, 'none');
+  assert.match(r.json.note, /only internal consistency/);
+  assert.match(r.json.note, /truncation or wholesale replacement/i);
+  assert.match(r.stderr, /no --checkpoint/);
+  assert.strictEqual(run(['verify', '--data-dir', f.dataDir, '--require-head']).status, 2);
+});
+
+test('verify: checkpoint validation errors are specific (malformed, legacy, foreign ledger first, truncated wording)', () => {
+  const f = fixtureDir(4);
+  const mal = run(['verify', '--data-dir', f.dataDir, '--checkpoint', f.cpFile(2, 'mal.json', { hash: '00' })]);
+  assert.strictEqual(mal.status, 2);
+  assert.strictEqual(mal.json.errors[0].code, 'CHECKPOINT_MALFORMED');
+  assert.ok(!mal.json.errors.some((e) => /rewrit/.test(e.message)));
+
+  const legacyFile = f.jf('legacy.json', { index: 2, hash: f.ledger.blocks[2].hash, ts: f.ledger.blocks[2].ts });
+  const legacy = run(['verify', '--data-dir', f.dataDir, '--checkpoint', legacyFile]);
+  assert.strictEqual(legacy.status, 2);
+  assert.strictEqual(legacy.json.errors[0].code, 'CHECKPOINT_LEGACY');
+  const allowed = run(['verify', '--data-dir', f.dataDir, '--checkpoint', legacyFile, '--allow-legacy-checkpoint']);
+  assert.strictEqual(allowed.status, 0, allowed.stderr);
+
+  const other = fx.makeChain({ blocks: 4 });
+  const foreign = f.jf('foreign.json', fx.cpAt(other.ledger, 4));
+  const fr = run(['verify', '--data-dir', f.dataDir, '--checkpoint', foreign]);
+  assert.strictEqual(fr.status, 2);
+  assert.strictEqual(fr.json.errors[0].code, 'CHECKPOINT_LEDGER');
+  assert.strictEqual(fr.json.errors[0].message, `this checkpoint belongs to a different ledger (${other.ledger.id}), not this chain (${f.ledger.id})`);
+  assert.ok(!fr.json.errors.some((e) => e.code === 'CHECKPOINT_MISMATCH' || /rewrit/.test(e.message)));
+
+  const file = path.join(f.dataDir, 'blocks.jsonl');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').split('\n').slice(0, 4).join('\n') + '\n');
+  const tr = run(['verify', '--data-dir', f.dataDir, '--checkpoint', f.cpFile(4)]);
+  assert.strictEqual(tr.status, 2);
+  assert.strictEqual(tr.json.errors[0].code, 'CHECKPOINT_TRUNCATED');
+  assert.match(tr.json.errors[0].message, /chain has 4 blocks including genesis, checkpoint needs index 4/);
+});
+
+test('verify-proof without a checkpoint is loudly NOT anchored; --require-anchor makes it exit 2', () => {
+  const f = fixtureDir(3);
+  const pf = f.jf('p.json', f.ledger.proof(f.ids[0][0]));
+  const r = run(['verify-proof', '--proof', pf]);
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.json.anchored, false);
+  assert.match(r.json.note, /NOT anchored/);
+  assert.match(r.stderr, /WARNING.*NOT anchored/);
+  const strict = run(['verify-proof', '--proof', pf, '--require-anchor']);
+  assert.strictEqual(strict.status, 2);
+});
+
+test('verify-proof --data-dir --checkpoint anchors an OLDER proof through the validated chain and reports coverage', () => {
+  const f = fixtureDir(4);
+  const older = f.jf('old.json', f.ledger.proof(f.ids[0][0])); // block 1
+  const direct = run(['verify-proof', '--proof', older, '--checkpoint', f.cpFile(3)]);
+  assert.strictEqual(direct.status, 2); // checkpoint alone cannot anchor it
+  assert.match(direct.json.note, /--data-dir/);
+  const viaChain = run(['verify-proof', '--proof', older, '--checkpoint', f.cpFile(3), '--data-dir', f.dataDir]);
+  assert.strictEqual(viaChain.status, 0, viaChain.stderr + viaChain.stdout);
+  assert.strictEqual(viaChain.json.anchored, true);
+  assert.strictEqual(viaChain.json.anchoredThrough, 'chain');
+  assert.strictEqual(viaChain.json.coverage, 'partial');
+  assert.strictEqual(viaChain.json.blocksAfterCheckpoint, 1);
+  // a proof from the block after the checkpoint is consistent but not protected
+  const newer = f.jf('new.json', f.ledger.proof(f.ids[3][0]));
+  const nr = run(['verify-proof', '--proof', newer, '--checkpoint', f.cpFile(3), '--data-dir', f.dataDir]);
+  assert.strictEqual(nr.status, 2);
+  assert.strictEqual(nr.json.valid, true);
+  assert.strictEqual(nr.json.anchored, false);
+  assert.match(nr.json.note, /after the checkpoint/);
+  // a proof from a different chain
+  const other = fx.makeChain({ blocks: 4 });
+  const fp = run(['verify-proof', '--proof', f.jf('foreign.json', other.ledger.proof(other.ids[0][0])), '--checkpoint', f.cpFile(3), '--data-dir', f.dataDir]);
+  assert.strictEqual(fp.status, 2);
+  assert.ok(fp.json.errors.some((e) => e.code === 'PROOF_CHAIN_MISMATCH' && e.field === 'blockHash'));
+  // chain/checkpoint failure: nothing is anchored
+  const bad = run(['verify-proof', '--proof', older, '--checkpoint', f.cpFile(3, 'bad.json', { hash: 'f'.repeat(64) }), '--data-dir', f.dataDir]);
+  assert.strictEqual(bad.status, 2);
+  assert.strictEqual(bad.json.anchored, false);
+  // --data-dir needs a checkpoint
+  assert.strictEqual(run(['verify-proof', '--proof', older, '--data-dir', f.dataDir]).status, 1);
+});
+
+test('verify-proof names the field that is wrong', () => {
+  const f = fixtureDir(3);
+  const p = f.ledger.proof(f.ids[1][0]);
+  const cases = [['merkleRoot', { merkleRoot: 'c'.repeat(64) }], ['blockHash', { blockHash: 'd'.repeat(64) }], ['header.index', { header: { ...p.header, index: 0 } }]];
+  for (const [field, over] of cases) {
+    const r = run(['verify-proof', '--proof', f.jf('x.json', { ...p, ...over })]);
+    assert.strictEqual(r.status, 2, field);
+    assert.ok(r.json.errors.some((e) => e.field === field), `${field}: ${JSON.stringify(r.json.errors)}`);
+    assert.match(r.stderr, new RegExp(field.replace('.', '\\.')));
+    assert.ok(r.json.errors.some((e) => e.code === 'PROOF_INVALID'));
+  }
+});
+
+test('audit CLI: exit 0 AUTHENTIC, 3 partial / no checkpoint, 2 on failure; --json; plain-language sections', () => {
+  const f = fixtureDir(4);
+  const entryFile = f.jf('entry.json', f.entries[0]);
+  const proofFile = f.jf('proof.json', f.ledger.proof(f.ids[0][0]));
+  const ok = run(['audit', '--data-dir', f.dataDir, '--checkpoint', f.cpFile(4), '--proof', proofFile, '--entry', entryFile]);
+  assert.strictEqual(ok.status, 0, ok.stdout + ok.stderr);
+  assert.match(ok.stdout, /VERDICT: AUTHENTIC/);
+  for (const h of ['Chain integrity', 'Ledger identity', 'Checkpoint coverage', 'Truncation', 'Proof anchoring through the chain', 'Entry authorship', 'Decryption']) assert.match(ok.stdout, new RegExp(h), h);
+  const j = run(['audit', '--data-dir', f.dataDir, '--checkpoint', f.cpFile(4), '--json']);
+  assert.strictEqual(j.json.verdict, 'AUTHENTIC');
+  assert.strictEqual(j.json.exitCode, 0);
+
+  const partial = run(['audit', '--data-dir', f.dataDir, '--checkpoint', f.cpFile(2)]);
+  assert.strictEqual(partial.status, 3);
+  assert.match(partial.stdout, /2 block\(s\) after the checkpoint are not protected by it/);
+  assert.strictEqual(run(['audit', '--data-dir', f.dataDir, '--checkpoint', f.cpFile(2), '--require-head']).status, 2);
+
+  const none = run(['audit', '--data-dir', f.dataDir]);
+  assert.strictEqual(none.status, 3);
+  assert.match(none.stdout, /INCONCLUSIVE/);
+  assert.doesNotMatch(none.stdout, /VERDICT: AUTHENTIC/);
+
+  const file = path.join(f.dataDir, 'blocks.jsonl');
+  const orig = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, orig.split('\n').slice(0, 4).join('\n') + '\n');
+  const trunc = run(['audit', '--data-dir', f.dataDir, '--checkpoint', f.cpFile(4)]);
+  assert.strictEqual(trunc.status, 2);
+  assert.match(trunc.stdout, /NOT AUTHENTIC/);
+  fs.writeFileSync(file, orig);
+  const foreign = run(['audit', '--data-dir', f.dataDir, '--checkpoint', f.jf('fc.json', fx.cpAt(fx.makeChain({ blocks: 4 }).ledger, 4)), '--json']);
+  assert.strictEqual(foreign.status, 2);
+  assert.match(foreign.json.sections.find((s) => s.id === 'identity').text, /different ledger/);
+  assert.strictEqual(run(['audit', '--data-dir', f.dataDir, '--key-file', f.jf('k', {})]).status, 1);
+});
+
+test('signed checkpoints: checkpoint --keystore signs; verify/audit --checkpoint-signer accept, reject unsigned/wrong/tampered', () => {
+  const f = fixtureDir(3);
+  const { ks, actor } = keygen(f.dir);
+  const signedFile = path.join(f.dir, 'signed.json');
+  const cp = run(['checkpoint', '--data-dir', f.dataDir, '--keystore', ks, '--out', signedFile]);
+  assert.strictEqual(cp.status, 0, cp.stderr);
+  assert.strictEqual(cp.json.signer, actor);
+  assert.match(cp.json.sig, /^[A-Za-z0-9_-]{86}$/);
+  assert.deepStrictEqual(readJson(signedFile), cp.json);
+  const ok = run(['verify', '--data-dir', f.dataDir, '--checkpoint', signedFile, '--checkpoint-signer', actor, '--require-head']);
+  assert.strictEqual(ok.status, 0, ok.stderr);
+  assert.strictEqual(ok.json.checkpointSignature.ok, true);
+  assert.strictEqual(run(['audit', '--data-dir', f.dataDir, '--checkpoint', signedFile, '--checkpoint-signer', actor]).status, 0);
+  // unsigned checkpoint when a signature is required
+  const unsigned = run(['verify', '--data-dir', f.dataDir, '--checkpoint', f.cpFile(3), '--checkpoint-signer', actor]);
+  assert.strictEqual(unsigned.status, 2);
+  assert.strictEqual(unsigned.json.errors[0].code, 'CHECKPOINT_UNSIGNED');
+  // another signer expected
+  const wrong = run(['verify', '--data-dir', f.dataDir, '--checkpoint', signedFile, '--checkpoint-signer', generateKeyPair().publicKey]);
+  assert.strictEqual(wrong.status, 2);
+  assert.strictEqual(wrong.json.errors[0].code, 'CHECKPOINT_SIGNER');
+  // tampered ts
+  const tampered = f.jf('t.json', { ...cp.json, ts: '2001-01-01T00:00:00.000Z' });
+  const tr = run(['audit', '--data-dir', f.dataDir, '--checkpoint', tampered, '--checkpoint-signer', actor]);
+  assert.strictEqual(tr.status, 2);
+  assert.strictEqual(run(['verify-proof', '--proof', f.jf('p.json', f.ledger.proof(f.ids[2][0])), '--checkpoint', tampered, '--checkpoint-signer', actor]).status, 2);
+  assert.strictEqual(run(['verify', '--data-dir', f.dataDir, '--checkpoint-signer', actor]).status, 1); // needs --checkpoint
+});
+
+test('entry extracts an entry and prints its entryHash; hash-entry recomputes it; both match the proof', () => {
+  const f = fixtureDir(3);
+  const id = f.ids[1][1];
+  const outFile = path.join(f.dir, 'got.json');
+  const e = run(['entry', '--data-dir', f.dataDir, '--id', id, '--out', outFile]);
+  assert.strictEqual(e.status, 0, e.stderr);
+  const proof = f.ledger.proof(id);
+  assert.strictEqual(e.json.entryHash, proof.entryHash);
+  assert.strictEqual(e.json.blockIndex, 2);
+  assert.strictEqual(e.json.chainValid, true);
+  assert.deepStrictEqual(readJson(outFile), f.entries.find((x) => x.id === id));
+  const h = run(['hash-entry', '--entry', outFile]);
+  assert.strictEqual(h.status, 0);
+  assert.strictEqual(h.json.entryHash, proof.entryHash);
+  assert.strictEqual(h.json.signatureValid, true);
+  const inline = run(['entry', '--data-dir', f.dataDir, '--id', id]);
+  assert.deepStrictEqual(inline.json.entry, readJson(outFile));
+  assert.strictEqual(run(['entry', '--data-dir', f.dataDir, '--id', 'nope']).status, 1);
+  const tampered = f.jf('tam.json', { ...readJson(outFile), type: 'evil' });
+  assert.strictEqual(run(['hash-entry', '--entry', tampered]).json.signatureValid, false);
+});
+
+// ---------------------------------------------------------------- operator commands
+
+test('actor prints the public id WITHOUT a passphrase', () => {
+  const dir = tmp();
+  const { ks, actor } = keygen(dir);
+  const r = run(['actor', '--keystore', ks], { KRUGER_PASSPHRASE: '' });
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.strictEqual(r.json.actor, actor);
+  assert.match(r.json.note, /no passphrase/);
+  assert.strictEqual(run(['actor', '--keystore', path.join(dir, 'missing')]).status, 1);
+  fs.writeFileSync(path.join(dir, 'junk'), '{"v":1}');
+  assert.strictEqual(run(['actor', '--keystore', path.join(dir, 'junk')]).status, 1);
+});
+
+test('init creates a ledger and prints its id; refuses to re-initialise; serve refuses a missing or empty data dir without --init', () => {
+  const dir = tmp();
+  const d = path.join(dir, 'data');
+  const env = { KRUGER_ADMIN_TOKEN: TOKEN };
+  const allow = ['--allow', generateKeyPair().publicKey];
+  const missing = run(['serve', '--data-dir', d, '--port', '0', ...allow], env);
+  assert.strictEqual(missing.status, 1);
+  assert.match(missing.stderr, new RegExp(`no ledger found in ${d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}; run \`kruger init --data-dir .*\` or pass --init to create one`));
+  assert.ok(!fs.existsSync(d), 'a refused serve must not create the directory');
+  fs.mkdirSync(d, { mode: 0o700 });
+  const empty = run(['serve', '--data-dir', d, '--port', '0', ...allow], env);
+  assert.strictEqual(empty.status, 1);
+  assert.match(empty.stderr, /no ledger found/);
+  assert.deepStrictEqual(fs.readdirSync(d), [], 'a refused serve must leave the directory untouched (no lock, no genesis)');
+  const init = run(['init', '--data-dir', d]);
+  assert.strictEqual(init.status, 0, init.stderr);
+  assert.match(init.json.ledger, /^[0-9a-f]{64}$/);
+  const v = run(['verify', '--data-dir', d]);
+  assert.strictEqual(v.json.ledger, init.json.ledger);
+  assert.strictEqual(v.json.blocks, 1);
+  const again = run(['init', '--data-dir', d]);
+  assert.strictEqual(again.status, 1);
+  assert.match(again.stderr, /already holds a ledger/);
+  assert.strictEqual(run(['verify', '--data-dir', d]).json.ledger, init.json.ledger);
+});
+
+test('serve --init creates a ledger on first run and reports it; a later start without --init reuses it', { skip: SERVICE_PRESENT ? false : 'no service' }, async () => {
+  const dir = tmp();
+  const d = path.join(dir, 'data');
+  const start = async (extra) => {
+    const child = spawn(process.execPath, [BIN, 'serve', '--data-dir', d, '--port', '0', '--allow', generateKeyPair().publicKey, ...extra], { env: childEnv({ KRUGER_ADMIN_TOKEN: TOKEN }), stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (x) => { err += x; });
+    const line = await new Promise((resolve, reject) => {
+      let buf = '';
+      const t = setTimeout(() => reject(new Error(`no start: ${err}`)), 15000);
+      child.stdout.on('data', (x) => { buf += x; const nl = buf.indexOf('\n'); if (nl !== -1) { clearTimeout(t); resolve(JSON.parse(buf.slice(0, nl))); } });
+      child.on('exit', (c) => { clearTimeout(t); reject(new Error(`exit ${c}: ${err}`)); });
+    });
+    const stop = async () => { child.kill('SIGTERM'); await new Promise((r) => { if (child.exitCode !== null) r(); else child.on('exit', r); }); };
+    return { line, stop };
+  };
+  const first = await start(['--init']);
+  assert.strictEqual(first.line.created, true);
+  assert.match(first.line.ledger, /^[0-9a-f]{64}$/);
+  await first.stop();
+  const second = await start([]);
+  assert.strictEqual(second.line.created, false);
+  assert.strictEqual(second.line.ledger, first.line.ledger);
+  await second.stop();
+});
+
+/** Fake ledger server. `script(entryNumber, entry)` returns { status, headers?, body? } for each POST /entries (1-based call count). */
+function fakeServer(script, { ledger = 'b'.repeat(64) } = {}) {
+  const log = { posts: [], gets: [] };
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const send = (status, obj, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json', ...headers }); res.end(JSON.stringify(obj)); };
+      log.gets.push(`${req.method} ${req.url}`);
+      if (req.method === 'GET' && req.url === '/checkpoint') return send(200, { index: 0, hash: ledger, ts: new Date().toISOString(), ledger });
+      if (req.method === 'GET' && req.url === '/health') return send(200, { status: 'ok', ledger, allowlist: true });
+      if (req.method === 'POST' && req.url === '/entries') {
+        const entry = JSON.parse(body);
+        log.posts.push(entry);
+        const r = script(log.posts.length, entry);
+        return send(r.status, r.body || { error: { code: 'x', message: 'x' } }, r.headers);
+      }
+      return send(404, { error: { code: 'not_found', message: 'no' } });
+    });
+  });
+  return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve({ url: `http://127.0.0.1:${srv.address().port}`, log, close: () => new Promise((r) => { srv.closeAllConnections(); srv.close(r); }), ledger })));
+}
+
+const runAsync = (args, env = {}) => new Promise((resolve) => {
+  const c = spawn(process.execPath, [BIN, ...args], { env: childEnv(env), stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = ''; let stderr = '';
+  c.stdout.on('data', (d) => { stdout += d; });
+  c.stderr.on('data', (d) => { stderr += d; });
+  c.on('close', (status) => { let json; try { json = JSON.parse(stdout); } catch { json = undefined; } resolve({ status, stdout, stderr, json }); });
+});
+
+test('append --server together with --out keeps the exact signed entry that was posted', async () => {
+  const dir = tmp();
+  const { ks } = keygen(dir);
+  const fake = await fakeServer(() => ({ status: 201, body: { accepted: true } }));
+  try {
+    const outFile = path.join(dir, 'kept.json');
+    const r = await runAsync(['append', '--keystore', ks, '--type', 'bill', '--data', '{"cents":5}', '--server', fake.url, '--out', outFile]);
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.strictEqual(r.json.out, outFile);
+    const kept = readJson(outFile);
+    assert.deepStrictEqual(kept, fake.log.posts[0]);
+    assert.strictEqual(r.json.entryHash, run(['hash-entry', '--entry', outFile]).json.entryHash);
+    assert.ok(verifyEntry(kept));
+    // refuses to clobber, and then posts nothing
+    const again = await runAsync(['append', '--keystore', ks, '--type', 'bill', '--data', '{}', '--server', fake.url, '--out', outFile]);
+    assert.notStrictEqual(again.status, 0);
+    assert.strictEqual(fake.log.posts.length, 1);
+  } finally { await fake.close(); }
+});
+
+test('append --server 429 message shows the Retry-After seconds', async () => {
+  const dir = tmp();
+  const { ks } = keygen(dir);
+  const fake = await fakeServer(() => ({ status: 429, headers: { 'retry-after': '42' }, body: { error: { code: 'rate_limited', message: 'actor rate limit exceeded' } } }));
+  try {
+    const r = await runAsync(['append', '--keystore', ks, '--type', 't', '--data', '{}', '--server', fake.url]);
+    assert.strictEqual(r.status, 1);
+    assert.match(r.stderr, /429/);
+    assert.match(r.stderr, /Retry-After: 42 s/);
+  } finally { await fake.close(); }
+});
+
+test('append --batch: one unlock, signs and posts in order, retries 429 honouring Retry-After, reports accepted/failed lines', { timeout: 60000 }, async () => {
+  const dir = tmp();
+  const { ks } = keygen(dir);
+  // call 2 is rate limited once (Retry-After 1) then accepted; the entry of line 4 is rejected with 400; everything else is accepted
+  let calls = 0;
+  const seenIds = [];
+  const fake = await fakeServer((n, entry) => {
+    calls++;
+    seenIds.push(entry.id);
+    if (calls === 2) return { status: 429, headers: { 'retry-after': '1' }, body: { error: { code: 'rate_limited', message: 'actor rate limit exceeded' } } };
+    if (entry.type === 'bad') return { status: 400, body: { error: { code: 'ENTRY_TS_SKEW', message: 'ts outside allowed clock skew' } } };
+    return { status: 201, body: { accepted: true } };
+  });
+  try {
+    const batch = path.join(dir, 'b.jsonl');
+    fs.writeFileSync(batch, [
+      JSON.stringify({ type: 'a', data: { i: 1 } }),
+      JSON.stringify({ type: 'a', data: { i: 2 } }),
+      '',
+      JSON.stringify({ type: 'bad', data: { i: 3 } }),
+      JSON.stringify({ type: 'a', data: { i: 4 } }),
+    ].join('\n') + '\n');
+    const keep = path.join(dir, 'signed.jsonl');
+    const t0 = Date.now();
+    const r = await runAsync(['append', '--keystore', ks, '--batch', batch, '--server', fake.url, '--out', keep]);
+    assert.strictEqual(r.status, 1, r.stderr); // one line failed
+    assert.ok(Date.now() - t0 >= 1000, 'the 429 must be waited out');
+    assert.match(r.stderr, /Retry-After 1 s/);
+    assert.deepStrictEqual(r.json.batch, { lines: 4, accepted: 3, failed: 1, notAttempted: 0 });
+    assert.deepStrictEqual(r.json.accepted.map((a) => a.line), [1, 2, 5]);
+    assert.deepStrictEqual(r.json.failed.map((x) => x.line), [4]);
+    assert.strictEqual(r.json.failed[0].status, 400);
+    assert.match(r.json.failed[0].error, /ENTRY_TS_SKEW/);
+    assert.strictEqual(r.json.ids.length, 3);
+    assert.match(r.stderr, /accepted lines: 1, 2, 5/);
+    // the 429'd entry was retried unchanged (same id twice), and every entry is signed by the one keystore
+    assert.strictEqual(seenIds[1], seenIds[2]);
+    const signedLines = fs.readFileSync(keep, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.strictEqual(signedLines.length, 4);
+    assert.ok(signedLines.every((e) => verifyEntry(e) && e.ledger === fake.ledger));
+    assert.deepStrictEqual(signedLines.map((e) => e.id).slice(0, 2), r.json.ids.slice(0, 2));
+    assert.deepStrictEqual(signedLines[1].payload.data, { i: 2 });
+  } finally { await fake.close(); }
+});
+
+test('append --batch: an invalid line sends nothing; a dead server stops cleanly and lists what was not attempted; offline needs --ledger and --out', { timeout: 60000 }, async () => {
+  const dir = tmp();
+  const { ks } = keygen(dir);
+  const fake = await fakeServer(() => ({ status: 201, body: {} }));
+  try {
+    const bad = path.join(dir, 'bad.jsonl');
+    fs.writeFileSync(bad, `${JSON.stringify({ type: 'a', data: 1 })}\nnot json\n${JSON.stringify({ type: '', data: 1 })}\n${JSON.stringify({ type: 'a' })}\n`);
+    const r = await runAsync(['append', '--keystore', ks, '--batch', bad, '--server', fake.url]);
+    assert.strictEqual(r.status, 1);
+    assert.deepStrictEqual(r.json.failed.map((f) => f.line), [2, 3, 4]);
+    assert.strictEqual(fake.log.posts.length, 0);
+    assert.match(r.stderr, /nothing was signed or sent/);
+    // type/data cannot be combined with --batch
+    assert.strictEqual((await runAsync(['append', '--keystore', ks, '--batch', bad, '--type', 'x', '--server', fake.url])).status, 1);
+    // authentication refused on line 1: stop, do not hammer the server with the other lines
+    const fake403 = await fakeServer(() => ({ status: 403, body: { error: { code: 'actor_not_allowed', message: 'actor is not allowed' } } }));
+    try {
+      const ok = path.join(dir, 'ok.jsonl');
+      fs.writeFileSync(ok, [1, 2, 3].map((i) => JSON.stringify({ type: 'a', data: i })).join('\n'));
+      const r2 = await runAsync(['append', '--keystore', ks, '--batch', ok, '--server', fake403.url]);
+      assert.strictEqual(r2.status, 1);
+      assert.strictEqual(fake403.log.posts.length, 1);
+      assert.deepStrictEqual(r2.json.notAttempted, [2, 3]);
+      assert.deepStrictEqual(r2.json.batch, { lines: 3, accepted: 0, failed: 1, notAttempted: 2 });
+      // offline signing
+      const off = path.join(dir, 'off.jsonl');
+      assert.strictEqual((await runAsync(['append', '--keystore', ks, '--batch', ok])).status, 1);
+      const o = await runAsync(['append', '--keystore', ks, '--batch', ok, '--ledger', 'c'.repeat(64), '--out', off]);
+      assert.strictEqual(o.status, 0, o.stderr);
+      assert.strictEqual(o.json.batch.accepted, 3);
+      assert.strictEqual(fs.readFileSync(off, 'utf8').trim().split('\n').length, 3);
+    } finally { await fake403.close(); }
+  } finally { await fake.close(); }
+});
+
+test('status --data-dir reports head, ledger, pending, disk and consistency; --server reports health and exits 2 when degraded', async () => {
+  const f = fixtureDir(3);
+  fs.writeFileSync(path.join(f.dataDir, 'pending.wal'), `${JSON.stringify(fx.signed(f.ledger, f.kp))}\n`);
+  const r = run(['status', '--data-dir', f.dataDir]);
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.strictEqual(r.json.health, 'ok');
+  assert.strictEqual(r.json.consistent, true);
+  assert.strictEqual(r.json.ledger, f.ledger.id);
+  assert.strictEqual(r.json.headIndex, 3);
+  assert.strictEqual(r.json.pending, 1);
+  assert.ok(r.json.diskBytes > 0);
+  assert.strictEqual(r.json.allowlist, null);
+  const file = path.join(f.dataDir, 'blocks.jsonl');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('"b":1', '"b":9'));
+  const bad = run(['status', '--data-dir', f.dataDir]);
+  assert.strictEqual(bad.status, 2);
+  assert.strictEqual(bad.json.consistent, false);
+  assert.strictEqual(run(['status']).status, 1);
+  assert.strictEqual(run(['status', '--data-dir', f.dataDir, '--server', 'http://127.0.0.1:1']).status, 1);
+
+  const fake = await fakeServer(() => ({ status: 201 }));
+  try {
+    const s = await runAsync(['status', '--server', fake.url]);
+    assert.strictEqual(s.status, 0, s.stderr);
+    assert.strictEqual(s.json.health, 'ok');
+    assert.strictEqual(s.json.ledger, fake.ledger);
+    assert.strictEqual(s.json.headIndex, 0);
+    assert.strictEqual(s.json.allowlist, true);
+  } finally { await fake.close(); }
+  const unreachable = await runAsync(['status', '--server', 'http://127.0.0.1:1']);
+  assert.strictEqual(unreachable.status, 1);
+  assert.match(unreachable.stderr, /could not reach the server/);
+});
+
+test('backup CLI: creates, verifies, refuses a non-empty destination, and verify exits 2 on tampering', () => {
+  const f = fixtureDir(3);
+  const out = path.join(f.dir, 'bk');
+  fs.writeFileSync(path.join(f.dataDir, 'lock'), JSON.stringify({ pid: process.pid, nonce: 'x', host: 'h', startedAt: 'now' }));
+  const r = run(['backup', '--data-dir', f.dataDir, '--out', out]);
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.strictEqual(r.json.head.hash, f.ledger.head.hash);
+  assert.ok(!fs.existsSync(path.join(out, 'lock')));
+  assert.strictEqual(run(['verify', '--data-dir', out, '--checkpoint', f.cpFile(3), '--require-head']).status, 0);
+  const v = run(['backup', '--verify', out]);
+  assert.strictEqual(v.status, 0, v.stderr);
+  assert.strictEqual(v.json.ok, true);
+  const again = run(['backup', '--data-dir', f.dataDir, '--out', out]);
+  assert.strictEqual(again.status, 1);
+  assert.match(again.stderr, /not empty/);
+  fs.appendFileSync(path.join(out, 'blocks.jsonl'), '\n');
+  const bad = run(['backup', '--verify', out]);
+  assert.strictEqual(bad.status, 2);
+  assert.ok(bad.json.errors.length > 0);
+  assert.strictEqual(run(['backup', '--data-dir', f.dataDir]).status, 1);
 });

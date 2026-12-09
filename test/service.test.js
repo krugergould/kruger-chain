@@ -238,3 +238,96 @@ test('F8: a stale lock left by the same pid in a previous incarnation does not s
   const a = open(dir);
   await a.close();
 }));
+
+// ---- operability ----
+test('requireExisting: a missing ledger is STORE_MISSING; nothing is created, no lock is left', () => withDir(async (dir) => {
+  const missing = path.join(dir, 'typo');
+  assert.throws(() => open(missing, { requireExisting: true }), (e) => e.code === 'STORE_MISSING' && e.message.includes(missing));
+  assert.ok(!fs.existsSync(missing), 'the directory must not be created');
+  // an existing but empty directory: still no genesis, no lock
+  const empty = path.join(dir, 'empty'); fs.mkdirSync(empty);
+  assert.throws(() => open(empty, { requireExisting: true }), (e) => e.code === 'STORE_MISSING');
+  assert.deepStrictEqual(fs.readdirSync(empty), []);
+  // empty blocks.jsonl (found under the lock): refused, and the lock is released
+  const blank = path.join(dir, 'blank'); fs.mkdirSync(blank); fs.writeFileSync(path.join(blank, 'blocks.jsonl'), '');
+  assert.throws(() => open(blank, { requireExisting: true }), (e) => e.code === 'STORE_MISSING');
+  assert.ok(!fs.existsSync(path.join(blank, 'lock')));
+  assert.strictEqual(fs.readFileSync(path.join(blank, 'blocks.jsonl'), 'utf8'), '');
+  // default (false) still initialises
+  const fresh = open(path.join(dir, 'fresh')); assert.strictEqual(fresh.ledger.blocks.length, 1); await fresh.close();
+}));
+
+test('requireExisting: an existing ledger opens normally', () => withDir(async (dir) => {
+  const a = open(dir); const id = a.ledger.id; await a.close();
+  const b = open(dir, { requireExisting: true });
+  assert.strictEqual(b.ledger.id, id);
+  await b.close();
+  assert.ok(!fs.existsSync(path.join(dir, 'lock')));
+}));
+
+test('corrupt chain: the startup error names the block, the code, the file and the recovery section', () => withDir(async (dir) => {
+  const a = open(dir);
+  const e = mk(a); a.ledger.append(e); a.store.appendPending(e); a.seal();
+  await a.close();
+  const f = path.join(dir, 'blocks.jsonl');
+  const lines = fs.readFileSync(f, 'utf8').split('\n');
+  const b1 = JSON.parse(lines[1]); b1.entries[0].payload.data.n = 999; lines[1] = JSON.stringify(b1);
+  fs.writeFileSync(f, lines.join('\n'));
+  assert.throws(() => open(dir), (err) => {
+    assert.strictEqual(err.code, 'CHAIN_INVALID');
+    assert.ok(Array.isArray(err.errors) && err.errors.length > 0);
+    assert.match(err.message, /block 1 [A-Z_]+/);
+    assert.ok(err.message.includes(f));
+    assert.match(err.message, /kruger verify --data-dir/);
+    assert.match(err.message, /SECURITY\.md#recovering-from-a-corrupt-chain/);
+    return true;
+  });
+  assert.ok(!fs.existsSync(path.join(dir, 'lock'))); // lock released on failure
+}));
+
+test('anomaly records survive a restart (bounded, no payload), older snapshots still load, junk is filtered', () => withDir(async (dir) => {
+  const CANARY = 'CANARY-PAYLOAD-IN-SNAPSHOT';
+  const a = open(dir, { anomalyLogSize: 3 });
+  for (let i = 0; i < 5; i++) {
+    const en = mk(a, Date.now(), { payload: { enc: false, data: { secret: CANARY } } });
+    a.anomalyLog.record(en, { score: 0.4, flags: ['new_type'] });
+  }
+  await a.close(); // close() saves the snapshot
+  const text = fs.readFileSync(path.join(dir, 'anomaly.json'), 'utf8');
+  assert.ok(!text.includes(CANARY));
+  assert.strictEqual(JSON.parse(text).anomalyLog.length, 3); // the ring buffer bound applies
+  const b = open(dir, { anomalyLogSize: 3 });
+  const listed = b.anomalyLog.list(10);
+  assert.strictEqual(listed.length, 3); // old code: empty after a restart
+  assert.deepStrictEqual(listed[0].flags, ['new_type']);
+  assert.ok(listed.every((r) => typeof r.entryId === 'string' && r.score === 0.4));
+  assert.ok(b.detector.size >= 0);
+  await b.close();
+  // older snapshot (no anomalyLog field), and a snapshot with hostile records
+  fs.writeFileSync(path.join(dir, 'anomaly.json'), JSON.stringify({ v: 1, actors: [] }));
+  const c = open(dir); assert.strictEqual(c.anomalyLog.size, 0); assert.strictEqual(c.recovery.anomalyStateReset, false); await c.close();
+  fs.writeFileSync(path.join(dir, 'anomaly.json'), JSON.stringify({ v: 1, actors: [], anomalyLog: [
+    { entryId: 'ok', actor: 'x', ts: 't', score: 0.5, flags: ['burst', 'evil'], payload: { secret: CANARY } },
+    { entryId: 'bad', score: 'NaN', flags: ['burst'] }, 'junk', null, { flags: 'no' }] }));
+  const d = open(dir);
+  const got = d.anomalyLog.list(10);
+  assert.strictEqual(got.length, 1);
+  assert.deepStrictEqual(got[0].flags, ['burst']);
+  assert.ok(!JSON.stringify(got).includes(CANARY));
+  await d.close();
+}));
+
+test('lock reclaim and WAL recovery are logged; effectiveConfig is exposed on the service', () => withDir(async (dir) => {
+  const lines = [];
+  const a = open(dir, { logLevel: 'info', logSink: (l) => lines.push(JSON.parse(l)) });
+  const e = mk(a); a.ledger.append(e); a.store.appendPending(e);
+  a.store.close(); // simulate a crash: lock released here, so plant a stale lock for a dead pid instead
+  fs.writeFileSync(path.join(dir, 'lock'), JSON.stringify({ pid: 2 ** 22 + 12345, nonce: 'a'.repeat(32), startedAt: new Date().toISOString(), host: os.hostname() }));
+  const b = open(dir, { logLevel: 'info', logSink: (l) => lines.push(JSON.parse(l)) });
+  const rec = lines.filter((x) => x.event === 'wal_recovery').pop();
+  assert.deepStrictEqual([rec.replayed, rec.quarantined, rec.truncatedTail, rec.level], [1, 0, false, 'info']);
+  assert.ok(lines.some((x) => x.event === 'lock_reclaimed' && x.level === 'warn' && x.pid === 2 ** 22 + 12345));
+  assert.strictEqual(b.effectiveConfig().autoSealMs, 0);
+  assert.throws(() => open(dir, { logLevel: 'loud' }), /logLevel/);
+  await b.close();
+}));
