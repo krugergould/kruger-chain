@@ -143,7 +143,7 @@ const lockFiles = (dir) => fs.readdirSync(dir).filter((f) => f.startsWith('lock'
 
 test('F8: lock file is JSON { pid, nonce, startedAt, host }', () => withStore((s, dir) => {
   const l = JSON.parse(fs.readFileSync(path.join(dir, 'lock'), 'utf8'));
-  assert.deepStrictEqual(Object.keys(l).sort(), ['host', 'nonce', 'pid', 'startedAt']);
+  assert.deepStrictEqual(Object.keys(l).filter((k) => k !== 'pidStart').sort(), ['host', 'nonce', 'pid', 'startedAt']); // pidStart: additive, Linux only
   assert.strictEqual(l.pid, process.pid);
   assert.strictEqual(l.nonce, s.nonce);
   assert.strictEqual(l.host, os.hostname());
@@ -304,3 +304,52 @@ test('usedBytes sums the data files', () => withStore((s) => {
   s.appendPending(entry());
   assert.strictEqual(s.usedBytes(), fs.statSync(s.pendingPath).size);
 }));
+
+// ---- lock liveness: zombies and pid reuse (Linux /proc) ----
+const hasProc = fs.existsSync('/proc/self/stat');
+const readState = (pid) => { try { const r = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); return r.slice(r.lastIndexOf(')') + 2, r.lastIndexOf(')') + 3); } catch { return null; } };
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+test('lock after kill -9: a killed-but-unreaped (zombie) holder is dead, the lock is reclaimed at once', { skip: !hasProc }, async () => {
+  const dir = tmp();
+  const child = spawn(process.execPath, ['-e', `const { FileStore } = require(${JSON.stringify(path.resolve(__dirname, '../src/store'))}); new FileStore(${JSON.stringify(dir)}).open(); process.stdout.write('ready'); setInterval(() => {}, 1000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  try {
+    await new Promise((res, rej) => { child.stdout.once('data', res); child.once('error', rej); child.once('exit', () => rej(new Error('child exited early'))); });
+    const holder = JSON.parse(fs.readFileSync(path.join(dir, 'lock'), 'utf8'));
+    assert.strictEqual(holder.pid, child.pid);
+    child.removeAllListeners('exit');
+    child.kill('SIGKILL');
+    // From here to open() the event loop is never yielded, so libuv cannot reap the child: it stays a zombie.
+    for (let i = 0; i < 400 && readState(child.pid) !== 'Z'; i++) sleepSync(5);
+    assert.strictEqual(readState(child.pid), 'Z', 'precondition: the killed child is an unreaped zombie');
+    assert.doesNotThrow(() => process.kill(child.pid, 0), 'precondition: kill(pid, 0) still says the zombie is alive (the old false positive)');
+    const s = new FileStore(dir).open(); // old code: STORE_LOCKED "locked by live process"
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'lock'), 'utf8')).pid, process.pid);
+    assert.strictEqual(s.reclaimed.pid, child.pid);
+    s.close();
+  } finally { try { child.kill('SIGKILL'); } catch { /* gone */ } rm(dir); }
+});
+
+test('lock records pidStart (Linux); a live pid whose start time differs is a reused pid: stale. Locks without pidStart are still read', { skip: !hasProc }, () => {
+  const dir = tmp();
+  try {
+    const a = new FileStore(dir).open();
+    const mine = JSON.parse(fs.readFileSync(path.join(dir, 'lock'), 'utf8'));
+    assert.match(mine.pidStart, /^\d+$/);
+    a.close();
+    // a lock naming a LIVE foreign pid (our parent) with a different start time: the pid was reused
+    const base = { pid: process.ppid, nonce: 'f'.repeat(32), startedAt: new Date().toISOString(), host: os.hostname() };
+    fs.writeFileSync(path.join(dir, 'lock'), JSON.stringify({ ...base, pidStart: '1' }));
+    const b = new FileStore(dir).open();
+    assert.strictEqual(b.reclaimed.pid, process.ppid);
+    b.close();
+    // the same live pid with its REAL start time is a live holder
+    const real = fs.readFileSync(`/proc/${process.ppid}/stat`, 'utf8');
+    const start = real.slice(real.lastIndexOf(')') + 2).split(' ')[19];
+    fs.writeFileSync(path.join(dir, 'lock'), JSON.stringify({ ...base, pidStart: start }));
+    assert.throws(() => new FileStore(dir).open(), (e) => e.code === 'STORE_LOCKED' && /delete/.test(e.message));
+    // an older lock without pidStart behaves exactly as before: live pid => refused
+    fs.writeFileSync(path.join(dir, 'lock'), JSON.stringify(base));
+    assert.throws(() => new FileStore(dir).open(), (e) => e.code === 'STORE_LOCKED');
+  } finally { rm(dir); }
+});
