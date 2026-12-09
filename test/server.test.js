@@ -14,13 +14,15 @@ const { generateKeyPair, signEntry, encryptPayload } = require('../src/crypto');
 const TOKEN = 'test-admin-token-0123456789';
 const AUTH = { Authorization: `Bearer ${TOKEN}` };
 
+let CUR = '0'.repeat(64); // ledger id of the service under test (set by harness; tests that open their own service set it too)
 function entryFor(kp, over = {}) {
-  return signEntry({ id: randomUUID(), actor: kp.publicKey, ts: new Date().toISOString(), type: 'event', payload: { enc: false, data: { n: 1 } }, ...over }, kp.privateKey);
+  return signEntry({ id: randomUUID(), ledger: CUR, actor: kp.publicKey, ts: new Date().toISOString(), type: 'event', payload: { enc: false, data: { n: 1 } }, ...over }, kp.privateKey);
 }
 
 async function harness(config = {}, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruger-http-'));
   const svc = openService({ dataDir: dir, config: { adminToken: TOKEN, log: () => {}, ...config } });
+  CUR = svc.ledger.id;
   await new Promise((r) => svc.server.listen(0, '127.0.0.1', r));
   const port = svc.server.address().port;
   const call = (method, p, { headers = {}, body, json = true } = {}) => new Promise((resolve, reject) => {
@@ -71,6 +73,10 @@ test('happy path end to end', () => harness({}, async ({ call, svc }) => {
   assert.deepStrictEqual([v.body.valid, v.body.errors, v.body.head.index], [true, [], 1]);
   const cp = await call('GET', '/checkpoint');
   assert.strictEqual(cp.body.hash, s.body.hash);
+  assert.deepStrictEqual(Object.keys(cp.body).sort(), ['hash', 'index', 'ledger', 'ts']);
+  assert.strictEqual(cp.body.ledger, svc.ledger.id); // clients need it to build entries
+  assert.deepStrictEqual(Object.keys(p.body).sort(), ['blockHash', 'entryHash', 'header', 'leafIndex', 'merkleRoot', 'proof', 'sig', 'treeSize']);
+  assert.strictEqual(Ledger.verifyProofAgainstCheckpoint(p.body, cp.body).anchored, true);
   const list = await call('GET', '/blocks?from=0&limit=1');
   assert.strictEqual(list.body.blocks.length, 1);
   assert.strictEqual(list.body.total, 2);
@@ -80,7 +86,7 @@ test('happy path end to end', () => harness({}, async ({ call, svc }) => {
   assert.strictEqual((await call('GET', '/blocks/99')).status, 404);
   assert.strictEqual((await call('GET', '/blocks/x')).status, 400);
   const h = await call('GET', '/health');
-  assert.deepStrictEqual(h.body, { status: 'ok' });
+  assert.deepStrictEqual(h.body, { status: 'ok', ledger: svc.ledger.id, allowlist: false });
   assert.strictEqual(svc.ledger.pending.length, 0);
 }));
 
@@ -173,15 +179,6 @@ test('admin endpoints: 401 without or with wrong token, no leak', () => harness(
   assert.strictEqual((await call('GET', '/anomalies', { headers: AUTH })).status, 200);
 }));
 
-test('repeated admin failures get rate limited (429) even for the right token afterwards', () => harness({}, async ({ call }) => {
-  let last;
-  for (let i = 0; i < 10; i++) last = await call('POST', '/seal', { headers: { Authorization: 'Bearer nope-nope-nope-nope' } });
-  assert.strictEqual(last.status, 401);
-  const r = await call('POST', '/seal', { headers: AUTH });
-  assert.strictEqual(r.status, 429);
-  assert.ok(Number(r.headers['retry-after']) >= 1);
-}));
-
 test('per-actor rate limit: 429 with Retry-After', () => harness({ rateLimit: { perActor: 3, perIp: 1000 } }, async ({ call }) => {
   const kp = generateKeyPair();
   const other = generateKeyPair();
@@ -226,11 +223,12 @@ test('restart persistence: same head, pending recovered, then sealable', async (
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruger-restart-'));
   try {
     const kp = generateKeyPair();
-    const e1 = entryFor(kp); const e2 = entryFor(kp);
     const cfg = { adminToken: TOKEN, log: () => {} };
-    let head;
+    let head; let e1; let e2;
     {
       const svc = openService({ dataDir: dir, config: cfg });
+      CUR = svc.ledger.id;
+      e1 = entryFor(kp); e2 = entryFor(kp);
       await new Promise((r) => svc.server.listen(0, '127.0.0.1', r));
       const base = `http://127.0.0.1:${svc.server.address().port}`;
       const post = (b) => fetch(`${base}/entries`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) });
@@ -256,6 +254,7 @@ test('/verify is valid on the live chain; tampering on disk is caught on reload 
   try {
     const cfg = { adminToken: TOKEN, log: () => {} };
     let svc = openService({ dataDir: dir, config: cfg });
+    CUR = svc.ledger.id;
     await new Promise((r) => svc.server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${svc.server.address().port}`;
     await fetch(`${base}/entries`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(entryFor(generateKeyPair())) });
@@ -342,3 +341,264 @@ test('rate limiter map stays bounded and entries expire', () => {
   assert.ok(l.map.size <= 50);
   assert.strictEqual(l.blocked('k499'), 0);
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Regression tests for the service-layer findings. Each one attacks the behaviour that was there before.
+const { RateLimiter, normalizeIp } = require('../src/server');
+
+const deepBody = (depth) => `{"id":"deep-1","ledger":"${CUR}","actor":"${'a'.repeat(64)}","ts":"${new Date().toISOString()}","type":"event","sig":"${'A'.repeat(86)}","payload":${'{"a":'.repeat(depth)}1${'}'.repeat(depth)}}`;
+
+test('F2: 3400-deep entry is rejected 400 ENTRY_LIMITS first; append, seal and restart still work', () => harness({}, async ({ call, svc, dir }) => {
+  const r = await call('POST', '/entries', { body: deepBody(3400) });
+  assert.strictEqual(r.status, 400);
+  assert.strictEqual(r.body.error.code, 'ENTRY_LIMITS');
+  assert.strictEqual(svc.ledger.pending.length, 0);
+  assert.strictEqual(fs.existsSync(svc.store.pendingPath) ? fs.readFileSync(svc.store.pendingPath, 'utf8') : '', '');
+  assert.strictEqual((await call('GET', '/health')).body.status, 'ok'); // not degraded by one bad entry
+  const kp = generateKeyPair();
+  const good = entryFor(kp);
+  assert.strictEqual((await call('POST', '/entries', { body: good })).status, 201);
+  assert.strictEqual((await call('POST', '/seal', { headers: AUTH })).status, 200); // old behaviour: 503 forever
+  const head = svc.ledger.head.hash;
+  await svc.close();
+  const again = openService({ dataDir: dir, config: { adminToken: TOKEN, log: () => {} } });
+  assert.strictEqual(again.ledger.head.hash, head);
+  assert.ok(again.ledger.proof(good.id));
+  await again.close();
+}));
+
+test('F2: limits are checked before anything else (before the actor/id checks) and cover width as well as depth', () => harness({}, async ({ call }) => {
+  const wide = { ...entryFor(generateKeyPair()), payload: { enc: false, data: Array.from({ length: 10001 }, () => 1) } };
+  const r = await call('POST', '/entries', { body: wide, headers: {} });
+  assert.strictEqual(r.body.error.code, 'ENTRY_LIMITS');
+  const noActor = await call('POST', '/entries', { body: { payload: JSON.parse(`${'{"a":'.repeat(40)}1${'}'.repeat(40)}`) } });
+  assert.strictEqual(noActor.body.error.code, 'ENTRY_LIMITS'); // not invalid_entry: limits come first
+}));
+
+test('F2: an entry the store cannot serialise is a 400, not a storage failure', () => harness({}, async ({ call, svc }) => {
+  svc.store.appendPending = () => { const e = new Error('nope'); e.code = 'RECORD_UNSERIALIZABLE'; throw e; };
+  const r = await call('POST', '/entries', { body: entryFor(generateKeyPair()) });
+  assert.strictEqual(r.status, 400);
+  assert.strictEqual((await call('GET', '/health')).status, 200);
+}));
+
+test('F5: ten bad admin tokens do not lock out the VALID token from the same IP', () => harness({}, async ({ call }) => {
+  let last;
+  for (let i = 0; i < 10; i++) last = await call('POST', '/seal', { headers: { Authorization: 'Bearer nope-nope-nope-nope' } });
+  assert.strictEqual(last.status, 401);
+  const wrong = await call('POST', '/seal', { headers: { Authorization: 'Bearer nope-nope-nope-nope' } });
+  assert.strictEqual(wrong.status, 429); // failures ARE limited...
+  assert.ok(Number(wrong.headers['retry-after']) >= 1);
+  assert.strictEqual((await call('POST', '/seal', { headers: AUTH })).status, 204); // ...but the valid token is always processed
+  assert.strictEqual((await call('GET', '/anomalies', { headers: AUTH })).status, 200);
+  assert.strictEqual((await call('GET', '/anomalies')).status, 429); // unauthenticated requests stay blocked
+}));
+
+test('F5: the valid admin token is not throttled by the per-IP limiter either', () => harness({ rateLimit: { perIp: 2 } }, async ({ call }) => {
+  for (let i = 0; i < 6; i++) assert.strictEqual((await call('GET', '/anomalies', { headers: AUTH })).status, 200);
+  assert.strictEqual((await call('GET', '/health')).status, 200);
+  assert.strictEqual((await call('GET', '/health')).status, 200);
+  assert.strictEqual((await call('GET', '/health')).status, 429);
+}));
+
+test('F6: eviction attack: 20000 distinct keys cannot reset a blocked key', () => {
+  let t = 0;
+  const l = new RateLimiter(60000, 5, 10001, () => t);
+  for (let i = 0; i < 6; i++) l.hit('victim');
+  assert.ok(l.blocked('victim') > 0);
+  for (let i = 0; i < 20000; i++) l.hit(`attacker-${i}`);
+  assert.ok(l.map.size <= 10001);
+  assert.ok(l.blocked('victim') > 0, 'blocked key was evicted by a key flood');
+  assert.ok(l.hit('victim') > 0);
+  t = 61000; // expires normally
+  assert.strictEqual(l.blocked('victim'), 0);
+});
+
+test('F6: a table full of blocked keys refuses NEW keys (429) instead of evicting', () => {
+  let t = 0;
+  const l = new RateLimiter(60000, 2, 10, () => t);
+  for (let i = 0; i < 10; i++) { l.hit(`b${i}`); l.hit(`b${i}`); l.hit(`b${i}`); } // all 10 over the limit
+  for (let i = 0; i < 50; i++) assert.ok(l.hit(`new${i}`) > 0);
+  assert.strictEqual(l.map.size, 10);
+  for (let i = 0; i < 10; i++) assert.ok(l.blocked(`b${i}`) > 0);
+  t = 61000;
+  assert.strictEqual(l.hit('new-after-expiry'), 0); // recovers once windows expire
+});
+
+test('F6: IPv6 is keyed by /64, IPv4-mapped by its IPv4', () => {
+  assert.strictEqual(normalizeIp('2001:db8:1:2:aaaa:bbbb:cccc:dddd'), normalizeIp('2001:DB8:1:2::1'));
+  assert.notStrictEqual(normalizeIp('2001:db8:1:2::1'), normalizeIp('2001:db8:1:3::1'));
+  assert.strictEqual(normalizeIp('::ffff:1.2.3.4'), '1.2.3.4');
+  assert.strictEqual(normalizeIp('::1'), normalizeIp('0:0:0:0:ffff::1'));
+  assert.strictEqual(normalizeIp('fe80::1%eth0'), normalizeIp('fe80::2'));
+});
+
+test('F6: an attacker rotating addresses inside one /64 shares one counter (trustProxy)', () => harness({ rateLimit: { perIp: 2 }, trustProxy: true }, async ({ call }) => {
+  const s = [];
+  for (let i = 1; i <= 4; i++) s.push((await call('GET', '/health', { headers: { 'X-Forwarded-For': `2001:db8:0:1::${i}` } })).status);
+  assert.deepStrictEqual(s, [200, 200, 429, 429]);
+  assert.strictEqual((await call('GET', '/health', { headers: { 'X-Forwarded-For': '2001:db8:0:2::1' } })).status, 200); // another /64
+}));
+
+test('F6: global appends cap stops random-actor flooding that evades per-actor limits', () => harness({ rateLimit: { global: 3, perActor: 100, perIp: 1000 } }, async ({ call, svc }) => {
+  const s = [];
+  for (let i = 0; i < 5; i++) s.push((await call('POST', '/entries', { body: entryFor(generateKeyPair()) })).status);
+  assert.deepStrictEqual(s, [201, 201, 201, 429, 429]);
+  assert.strictEqual(svc.ledger.pending.length, 3);
+}));
+
+test('F6: global cap defaults to 600 per window', () => harness({ rateLimit: { perActor: 100000, perIp: 100000 } }, async ({ call }) => {
+  const kp = generateKeyPair();
+  const e = entryFor(kp);
+  // bodies that fail fast still count against the global cap; 600 allowed, the 601st is refused
+  let last;
+  for (let i = 0; i < 601; i++) last = await call('POST', '/entries', { body: { ...e, sig: 'A'.repeat(86) } });
+  assert.strictEqual(last.status, 429);
+}));
+
+test('trustProxy=false ignores X-Forwarded-For entirely; trustProxy=true uses the LAST hop', async () => {
+  await harness({ rateLimit: { perIp: 2 } }, async ({ call }) => {
+    const s = [];
+    for (let i = 0; i < 4; i++) s.push((await call('GET', '/health', { headers: { 'X-Forwarded-For': `203.0.113.${i}, 198.51.100.${i}` } })).status);
+    assert.deepStrictEqual(s, [200, 200, 429, 429]);
+  });
+  await harness({ rateLimit: { perIp: 2 }, trustProxy: true }, async ({ call }) => {
+    const s = [];
+    for (let i = 0; i < 4; i++) s.push((await call('GET', '/health', { headers: { 'X-Forwarded-For': `203.0.113.${i}, 198.51.100.7` } })).status);
+    assert.deepStrictEqual(s, [200, 200, 429, 429]); // client-supplied first hops cannot dodge the limit
+  });
+});
+
+test('F7: /verify result is cached by (head, block count); a seal invalidates it; no recompute otherwise', () => harness({ rateLimit: { verify: 100 } }, async ({ call, svc }) => {
+  assert.strictEqual(svc.server.stats.verifyComputations, 0);
+  const a = await call('GET', '/verify');
+  const b = await call('GET', '/verify');
+  assert.deepStrictEqual(a.body, b.body);
+  assert.strictEqual(a.body.valid, true);
+  assert.strictEqual(svc.server.stats.verifyComputations, 1); // old behaviour: 2
+  await call('POST', '/entries', { body: entryFor(generateKeyPair()) });
+  await call('GET', '/verify');
+  assert.strictEqual(svc.server.stats.verifyComputations, 1); // pending entries do not change the sealed chain
+  await call('POST', '/seal', { headers: AUTH });
+  const c = await call('GET', '/verify');
+  assert.strictEqual(svc.server.stats.verifyComputations, 2);
+  assert.strictEqual(c.body.head.index, 1);
+  await call('GET', '/verify');
+  assert.strictEqual(svc.server.stats.verifyComputations, 2);
+}));
+
+test('F7: concurrent /verify requests share one computation', () => harness({ rateLimit: { verify: 100 } }, async ({ call, svc }) => {
+  const rs = await Promise.all(Array.from({ length: 8 }, () => call('GET', '/verify')));
+  assert.ok(rs.every((r) => r.status === 200 && r.body.valid));
+  assert.strictEqual(svc.server.stats.verifyComputations, 1);
+}));
+
+test('F7: /verify has its own tighter per-IP limit (default 6), cached or not; admin token exempt', () => harness({}, async ({ call }) => {
+  const s = [];
+  for (let i = 0; i < 8; i++) s.push((await call('GET', '/verify')).status);
+  assert.deepStrictEqual(s, [200, 200, 200, 200, 200, 200, 429, 429]);
+  assert.strictEqual((await call('GET', '/verify', { headers: AUTH })).status, 200);
+  assert.strictEqual((await call('GET', '/health')).status, 200); // other endpoints unaffected
+}));
+
+test('F9: appendBlock fails after the in-memory seal: nothing non-durable is served, writes are refused, health degraded', () => harness({}, async ({ call, svc }) => {
+  const genesis = svc.ledger.head.hash;
+  const e = entryFor(generateKeyPair());
+  assert.strictEqual((await call('POST', '/entries', { body: e })).status, 201);
+  svc.store.appendBlock = () => { throw new Error('EIO'); };
+  const s = await call('POST', '/seal', { headers: AUTH });
+  assert.strictEqual(s.status, 503);
+  assert.strictEqual(svc.ledger.head.index, 1); // memory is ahead of disk
+  const cp = await call('GET', '/checkpoint');
+  assert.deepStrictEqual([cp.body.index, cp.body.hash, cp.body.ledger], [0, genesis, svc.ledger.id]); // old behaviour: index 1
+  const list = await call('GET', '/blocks');
+  assert.strictEqual(list.body.total, 1);
+  assert.strictEqual((await call('GET', '/blocks/1')).status, 404);
+  assert.strictEqual((await call('GET', `/entries/${e.id}/proof`)).status, 404);
+  const v = await call('GET', '/verify');
+  assert.strictEqual(v.body.head.index, 0);
+  assert.strictEqual((await call('POST', '/entries', { body: entryFor(generateKeyPair()) })).status, 503);
+  assert.strictEqual((await call('POST', '/seal', { headers: AUTH })).status, 503);
+  const h = await call('GET', '/health');
+  assert.deepStrictEqual([h.status, h.body.status], [503, 'degraded']);
+}));
+
+test('F9: WAL rewrite failing after a durable block: the block stays served, the service degrades', () => harness({}, async ({ call, svc }) => {
+  const e = entryFor(generateKeyPair());
+  await call('POST', '/entries', { body: e });
+  svc.store.rewritePendingAfterSeal = () => { throw new Error('EIO'); };
+  assert.strictEqual((await call('POST', '/seal', { headers: AUTH })).status, 503);
+  assert.strictEqual((await call('GET', '/checkpoint')).body.index, 1); // block line was fsynced: it is durable
+  assert.strictEqual((await call('GET', '/health')).body.status, 'degraded');
+}));
+
+test('F9: an entry whose WAL write failed is not acknowledged, is never sealed, and is never served', () => harness({}, async ({ call, svc }) => {
+  const e = entryFor(generateKeyPair());
+  svc.store.appendPending = () => { throw new Error('EIO'); };
+  assert.strictEqual((await call('POST', '/entries', { body: e })).status, 503);
+  assert.strictEqual((await call('POST', '/seal', { headers: AUTH })).status, 503);
+  assert.strictEqual((await call('GET', `/entries/${e.id}/proof`)).status, 404);
+  assert.strictEqual((await call('GET', '/blocks')).body.total, 1);
+}));
+
+test('F14: request targets that are not origin-form paths are rejected 400 (//x/entries was routed as /entries)', () => harness({}, async ({ call, svc }) => {
+  const e = entryFor(generateKeyPair());
+  for (const p of ['//x/entries', '///entries', '/\\x/entries', '/', 'entries', '*', 'http://evil.example/entries']) {
+    const r = await call('POST', p, { body: e });
+    assert.strictEqual(r.status, 400, p);
+    if (r.body) assert.strictEqual(r.body.error.code, 'bad_request', p); // (some targets are already refused by the HTTP parser)
+  }
+  assert.strictEqual(svc.ledger.pending.length, 0);
+  assert.strictEqual((await call('POST', '/entries', { body: e })).status, 201);
+  assert.strictEqual((await call('GET', '/blocks?from=0')).status, 200);
+}));
+
+test('disk fill: maxStoreBytes makes writes 507, /health shows full; 0 means unlimited', async () => {
+  await harness({ maxStoreBytes: 2500, rateLimit: { perActor: 1000, global: 1000 } }, async ({ call, svc }) => {
+    const kp = generateKeyPair();
+    let status; let n = 0;
+    do { status = (await call('POST', '/entries', { body: entryFor(kp) })).status; n++; } while (status === 201 && n < 50);
+    assert.strictEqual(status, 507);
+    assert.ok(n > 1 && n < 50);
+    assert.ok(svc.store.usedBytes() <= 2500, `used ${svc.store.usedBytes()}`);
+    const h = await call('GET', '/health');
+    assert.deepStrictEqual([h.status, h.body.status], [507, 'full']);
+    assert.strictEqual((await call('POST', '/seal', { headers: AUTH })).status, 507);
+    assert.strictEqual((await call('GET', '/checkpoint')).status, 200); // reads keep working
+  });
+  await harness({ maxStoreBytes: 0 }, async ({ call }) => {
+    for (let i = 0; i < 5; i++) assert.strictEqual((await call('POST', '/entries', { body: entryFor(generateKeyPair()) })).status, 201);
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruger-cfg-'));
+  const svc = openService({ dataDir: dir, config: { adminToken: TOKEN, log: () => {} } });
+  try {
+    assert.throws(() => createServer({ ledger: svc.ledger, store: svc.store, config: { adminToken: TOKEN, maxStoreBytes: -1 } }), /maxStoreBytes/);
+    assert.throws(() => createServer({ ledger: svc.ledger, store: svc.store, config: { adminToken: TOKEN, maxStoreBytes: 1.5 } }), /maxStoreBytes/);
+  } finally { await svc.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('allowlist: /health exposes only a boolean; requireAllowlist makes createServer refuse an empty allowlist', async () => {
+  const kp = generateKeyPair();
+  await harness({ allowedActors: [kp.publicKey] }, async ({ call }) => {
+    const h = await call('GET', '/health');
+    assert.strictEqual(h.body.allowlist, true);
+    assert.ok(!h.text.includes(kp.publicKey));
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruger-cfg-'));
+  const svc = openService({ dataDir: dir, config: { adminToken: TOKEN, log: () => {} } });
+  try {
+    for (const allowedActors of [undefined, []]) {
+      assert.throws(() => createServer({ ledger: svc.ledger, store: svc.store, config: { adminToken: TOKEN, requireAllowlist: true, allowedActors } }), /requireAllowlist/);
+    }
+    createServer({ ledger: svc.ledger, store: svc.store, config: { adminToken: TOKEN, requireAllowlist: true, allowedActors: [kp.publicKey] } });
+    createServer({ ledger: svc.ledger, store: svc.store, config: { adminToken: TOKEN } }); // default: not required
+  } finally { await svc.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('entry for another ledger or without a ledger field: 400 wrong_ledger', () => harness({}, async ({ call }) => {
+  const kp = generateKeyPair();
+  assert.strictEqual((await call('POST', '/entries', { body: entryFor(kp, { ledger: 'b'.repeat(64) }) })).body.error.code, 'wrong_ledger');
+  const { ledger, ...rest } = entryFor(kp); // eslint-disable-line no-unused-vars
+  assert.strictEqual((await call('POST', '/entries', { body: rest })).status, 400);
+  assert.strictEqual((await call('POST', '/entries', { body: { ...entryFor(kp), extra: 1 } })).body.error.code, 'unknown_field');
+}));

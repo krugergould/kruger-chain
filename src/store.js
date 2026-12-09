@@ -4,12 +4,19 @@
 //   dir/pending.wal      one pending entry per line (write-ahead log)
 //   dir/pending.rejected quarantined pending entries (never applied), one JSON record per line
 //   dir/anomaly.json     detector snapshot (atomic temp + rename; not security critical)
-//   dir/lock             single-writer lock holding the owner pid
-// Files are created 0600 and the directory 0700. Everything fails closed: a line that does not
+//   dir/lock             single-writer lock: JSON { pid, nonce, startedAt, host } (see FileStore#open)
+// Files are created 0600 and the directory 0700; data files are opened with O_NOFOLLOW, so a symlink planted in the
+// data dir is refused (ELOOP) instead of followed. Everything fails closed: a line that does not
 // parse is an error, never skipped. The only tolerated artifact is ONE truncated final line of
 // pending.wal (a crash in the middle of an append), which is reported and dropped.
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
+
+const C = fs.constants;
+const NOFOLLOW = C.O_NOFOLLOW || 0; // 0 on platforms without O_NOFOLLOW (Windows)
+const activeNonces = new Set(); // nonces of FileStore instances in THIS process that currently hold a lock
 
 function storeError(code, message, extra) {
   const e = new Error(message);
@@ -38,14 +45,53 @@ function fsyncDir(dir) {
   }
 }
 
+function readFileNoFollow(file) {
+  const fd = fs.openSync(file, C.O_RDONLY | NOFOLLOW);
+  try {
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** JSON.stringify that reports an unserialisable record as RECORD_UNSERIALIZABLE (a bad record, not a storage failure). */
+function serializeRecord(obj) {
+  try {
+    const s = JSON.stringify(obj);
+    if (typeof s !== 'string') throw new TypeError('record is not JSON serialisable');
+    return s;
+  } catch (e) {
+    throw storeError('RECORD_UNSERIALIZABLE', `record cannot be serialised: ${e.message}`);
+  }
+}
+
 function writeFileDurable(file, data) {
-  const fd = fs.openSync(file, 'w', 0o600);
+  try { fs.unlinkSync(file); } catch (e) { if (e.code !== 'ENOENT') throw e; } // stale temp from a crash (or a planted symlink: unlinked, not followed)
+  const fd = fs.openSync(file, C.O_WRONLY | C.O_CREAT | C.O_EXCL | NOFOLLOW, 0o600);
   try {
     fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/** Returns { pid, nonce, host } or null if unreadable. A legacy lock (plain pid) has no nonce and no host. */
+function parseLock(raw) {
+  const t = String(raw).trim();
+  if (/^\d+$/.test(t)) { const pid = Number(t); return pid > 0 ? { pid, nonce: undefined, host: undefined } : null; }
+  try {
+    const o = JSON.parse(t);
+    if (o && typeof o === 'object' && Number.isInteger(o.pid) && o.pid > 0 && typeof o.nonce === 'string' && typeof o.host === 'string') return o;
+  } catch { /* fall through */ }
+  return null;
+}
+
+function lockIsLive(info) {
+  if (info.host !== undefined && info.host !== os.hostname()) return false; // another host / a previous container
+  if (!pidAlive(info.pid)) return false;
+  if (info.pid === process.pid) return info.nonce !== undefined && activeNonces.has(info.nonce);
+  return true;
 }
 
 class FileStore {
@@ -58,35 +104,59 @@ class FileStore {
     this.anomalyPath = path.join(this.dir, 'anomaly.json');
     this.lockPath = path.join(this.dir, 'lock');
     this._locked = false;
+    this.nonce = crypto.randomBytes(16).toString('hex'); // identifies this instance (and incarnation) in the lock file
   }
 
-  /** Creates the directory (0700) and takes the single-writer lock. Throws if another live process holds it. */
+  /**
+   * Creates the directory (0700) and takes the single-writer lock. Throws STORE_LOCKED if another live holder owns it.
+   * The lock file is JSON { pid, nonce, startedAt, host }. A lock is LIVE only if its pid is alive AND the host matches
+   * os.hostname() AND (pid !== process.pid OR its nonce belongs to a FileStore instance of this process that still holds it).
+   * So a lock naming our own pid with an unknown nonce (a previous incarnation, e.g. node is PID 1 in every container) is stale.
+   * Stale locks are reclaimed atomically: rename to a unique tombstone (only one racer's rename succeeds), then create the new
+   * lock with O_EXCL; whoever loses re-reads. If a rename displaced a FRESH lock (it appeared between our read and our rename)
+   * it is linked back and we re-check. Limits: a reused pid on the same host looks live (remove the lock by hand).
+   */
   open() {
     if (this._locked) return this;
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const host = os.hostname();
+    for (let attempt = 0; attempt < 10; attempt++) {
       let fd;
       try {
-        fd = fs.openSync(this.lockPath, 'wx', 0o600);
+        fd = fs.openSync(this.lockPath, C.O_WRONLY | C.O_CREAT | C.O_EXCL | NOFOLLOW, 0o600);
       } catch (e) {
         if (e.code !== 'EEXIST') throw e;
-        let raw = '';
-        try { raw = fs.readFileSync(this.lockPath, 'utf8').trim(); } catch (e2) { if (e2.code === 'ENOENT') continue; throw e2; }
-        const pid = /^\d+$/.test(raw) ? Number(raw) : NaN;
-        if (!Number.isInteger(pid) || pid <= 0) {
+        let raw;
+        try { raw = readFileNoFollow(this.lockPath); } catch (e2) { if (e2.code === 'ENOENT') continue; throw e2; }
+        const info = parseLock(raw);
+        if (info === null) {
           throw storeError('STORE_LOCKED', `store lock file ${this.lockPath} is unreadable; remove it manually once you are sure no other process is using ${this.dir}`);
         }
-        if (pidAlive(pid)) throw storeError('STORE_LOCKED', `store ${this.dir} is locked by live process ${pid}`, { pid });
-        try { fs.unlinkSync(this.lockPath); } catch (e3) { if (e3.code !== 'ENOENT') throw e3; } // stale lock: owner is dead
+        if (lockIsLive(info)) throw storeError('STORE_LOCKED', `store ${this.dir} is locked by live process ${info.pid}`, { pid: info.pid });
+        const tomb = `${this.lockPath}.stale-${process.pid}-${this.nonce.slice(0, 8)}-${crypto.randomBytes(4).toString('hex')}`;
+        try {
+          fs.renameSync(this.lockPath, tomb);
+        } catch (e3) {
+          if (e3.code === 'ENOENT') continue; // another racer reclaimed it first
+          throw e3;
+        }
+        let moved = null;
+        try { moved = readFileNoFollow(tomb); } catch { /* unreadable tombstone: treat as displaced */ }
+        if (moved !== raw) { try { fs.linkSync(tomb, this.lockPath); } catch { /* someone else took the name; the loop re-checks */ } }
+        try { fs.unlinkSync(tomb); } catch { /* best effort */ }
         continue;
       }
       try {
-        fs.writeFileSync(fd, String(process.pid));
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, nonce: this.nonce, startedAt: new Date().toISOString(), host }));
         fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
+      } catch (e) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+        try { fs.unlinkSync(this.lockPath); } catch { /* ignore */ }
+        throw e;
       }
+      fs.closeSync(fd);
       this._locked = true;
+      activeNonces.add(this.nonce);
       fsyncDir(this.dir);
       return this;
     }
@@ -97,21 +167,34 @@ class FileStore {
     if (!this._locked) throw storeError('STORE_CLOSED', 'store is not open');
   }
 
-  /** Releases the lock. Idempotent. */
+  /** Releases the lock (only if the file still carries OUR nonce). Idempotent. */
   close() {
     if (!this._locked) return;
     this._locked = false;
+    activeNonces.delete(this.nonce);
     try {
-      if (fs.readFileSync(this.lockPath, 'utf8').trim() === String(process.pid)) fs.unlinkSync(this.lockPath);
+      const info = parseLock(readFileNoFollow(this.lockPath));
+      if (info && info.nonce === this.nonce) fs.unlinkSync(this.lockPath);
     } catch { /* already gone */ }
+  }
+
+  /** Total bytes of the data files (blocks, WAL, quarantine, anomaly snapshot). Used for the disk-fill cap. */
+  usedBytes() {
+    let n = 0;
+    for (const f of [this.blocksPath, this.pendingPath, this.rejectedPath, this.anomalyPath]) {
+      try { n += fs.lstatSync(f).size; } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }
+    return n;
   }
 
   _appendLine(file, obj) {
     this._requireOpen();
-    const created = !fs.existsSync(file);
-    const fd = fs.openSync(file, 'a', 0o600);
+    const line = serializeRecord(obj) + '\n'; // BEFORE touching the file: a bad record never counts as a storage failure
+    let created = false;
+    try { fs.lstatSync(file); } catch (e) { if (e.code === 'ENOENT') created = true; else throw e; }
+    const fd = fs.openSync(file, C.O_WRONLY | C.O_APPEND | C.O_CREAT | NOFOLLOW, 0o600);
     try {
-      fs.writeFileSync(fd, JSON.stringify(obj) + '\n');
+      fs.writeFileSync(fd, line);
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
@@ -123,7 +206,7 @@ class FileStore {
   _readJsonl(file, label, allowTruncatedTail) {
     let text;
     try {
-      text = fs.readFileSync(file, 'utf8');
+      text = readFileNoFollow(file);
     } catch (e) {
       if (e.code === 'ENOENT') return { items: [], truncatedTail: false };
       throw e;
@@ -191,7 +274,7 @@ class FileStore {
   rewritePending(entries) {
     this._requireOpen();
     const tmp = `${this.pendingPath}.tmp-${process.pid}`;
-    writeFileDurable(tmp, entries.map((e) => JSON.stringify(e) + '\n').join(''));
+    writeFileDurable(tmp, entries.map((e) => serializeRecord(e) + '\n').join(''));
     fs.renameSync(tmp, this.pendingPath);
     fsyncDir(this.dir);
   }
@@ -209,7 +292,14 @@ class FileStore {
 
   /** Appends a record of a pending entry that was refused on replay. */
   quarantine(entry, reason) {
-    this._appendLine(this.rejectedPath, { rejectedAt: new Date().toISOString(), reason: String(reason), entry });
+    const rejectedAt = new Date().toISOString();
+    try {
+      this._appendLine(this.rejectedPath, { rejectedAt, reason: String(reason), entry });
+    } catch (e) {
+      if (e.code !== 'RECORD_UNSERIALIZABLE') throw e;
+      // e.g. an entry nested so deeply that JSON.stringify overflows: keep a stub so nothing vanishes silently
+      this._appendLine(this.rejectedPath, { rejectedAt, reason: String(reason), entry: null, note: 'original entry could not be serialised', id: entry && typeof entry.id === 'string' ? entry.id.slice(0, 128) : null });
+    }
   }
 
   saveAnomalyState(state) {
@@ -224,7 +314,7 @@ class FileStore {
   loadAnomalyState() {
     let text;
     try {
-      text = fs.readFileSync(this.anomalyPath, 'utf8');
+      text = readFileNoFollow(this.anomalyPath);
     } catch (e) {
       if (e.code === 'ENOENT') return null;
       throw e;
@@ -233,4 +323,4 @@ class FileStore {
   }
 }
 
-module.exports = { FileStore };
+module.exports = { FileStore, serializeRecord };

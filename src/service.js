@@ -1,6 +1,6 @@
 'use strict';
 // Wires Ledger + FileStore + AnomalyDetector + HTTP server, with fail-closed startup.
-const { Ledger } = require('./ledger');
+const { Ledger, assertEntryLimits } = require('./ledger');
 const { FileStore } = require('./store');
 const { AnomalyDetector, AnomalyLog } = require('./anomaly');
 const { createServer, sealAndPersist } = require('./server');
@@ -20,6 +20,9 @@ function fail(code, message, errors) {
  */
 function openService({ dataDir, config = {} } = {}) {
   const cfg = config || {};
+  if (cfg.requireAllowlist === true && !(Array.isArray(cfg.allowedActors) && cfg.allowedActors.length > 0)) {
+    throw fail('ALLOWLIST_REQUIRED', 'refusing to start: requireAllowlist is set but allowedActors is empty');
+  }
   const log = typeof cfg.log === 'function' ? cfg.log : (...a) => console.warn(...a); // eslint-disable-line no-console
   const baseClock = typeof cfg.clock === 'function' ? cfg.clock : Date.now;
   let replayTs = null; // while replaying the WAL, entries are judged against their own ts (the skew window has passed)
@@ -62,6 +65,7 @@ function openService({ dataDir, config = {} } = {}) {
     for (const en of pending.entries) {
       let reason = null;
       try {
+        assertEntryLimits(en); // FIRST: nothing below may hash, recurse into or re-serialise an entry that violates the limits
         if (sealed.has(en.id) && sealed.get(en.id) === entryHash(en)) {
           // crash between writing the block and rewriting the WAL: already committed, not an error
           recovery.alreadySealed++;
@@ -73,15 +77,16 @@ function openService({ dataDir, config = {} } = {}) {
         ledger.append(en);
         recovery.replayed++;
       } catch (e) {
-        reason = e.message;
+        reason = e && e.code ? `${e.code}: ${e.message}` : String(e && e.message);
       } finally {
         replayTs = null;
       }
       if (reason !== null) {
         store.quarantine(en, reason);
-        recovery.quarantined.push({ id: en.id === undefined ? null : en.id, reason });
+        const shownId = typeof en.id === 'string' ? en.id.slice(0, 128) : null;
+        recovery.quarantined.push({ id: shownId, reason });
         dropped = true;
-        log(`kruger: quarantined pending entry ${en.id}: ${reason} (see pending.rejected)`);
+        log(`kruger: quarantined pending entry ${shownId}: ${reason} (see pending.rejected)`);
       }
     }
     if (dropped) store.rewritePending(ledger.pending.map((e) => structuredClone(e)));
