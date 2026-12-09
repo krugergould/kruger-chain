@@ -844,6 +844,8 @@ async function cmdStatus(o) {
       pending: Number.isInteger(hj.pending) ? hj.pending : null,
       allowlist: typeof hj.allowlist === 'boolean' ? hj.allowlist : null,
       diskBytes: Number.isInteger(hj.diskBytes) ? hj.diskBytes : null,
+      version: typeof hj.version === 'string' ? hj.version : null,
+      uptimeSeconds: Number.isInteger(hj.uptimeSeconds) ? hj.uptimeSeconds : null,
       consistent: null,
       notes: [],
     };

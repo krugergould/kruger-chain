@@ -50,7 +50,7 @@ function checkCheckpoint(blocks, cp, { allowLegacy = false, signer } = {}) {
   }
   if (headIndex === null || headIndex < cp.index) {
     const n = headIndex === null ? 0 : headIndex + 1;
-    errors.push({ blockIndex: null, code: 'CHECKPOINT_TRUNCATED', message: `chain has ${plural(n, 'block', 'blocks')} including genesis (indexes 0..${n - 1}), checkpoint needs index ${cp.index}: the chain was truncated or is older than the checkpoint` });
+    errors.push({ blockIndex: null, code: 'CHECKPOINT_TRUNCATED', message: `chain has ${plural(n, 'block', 'blocks')} including genesis, checkpoint needs index ${cp.index} (the chain's last index is ${n - 1}): the chain was truncated or is older than the checkpoint` });
   } else if (!blocks[cp.index] || blocks[cp.index].hash !== cp.hash) {
     errors.push({ blockIndex: cp.index, code: 'CHECKPOINT_MISMATCH', message: `block ${cp.index} of this chain has a different hash than the checkpoint pins: history before the checkpoint differs from what was published` });
   }
@@ -61,7 +61,7 @@ function checkCheckpoint(blocks, cp, { allowLegacy = false, signer } = {}) {
   return res;
 }
 
-const NO_CHECKPOINT_NOTE = 'No --checkpoint was given: only the chain\'s internal consistency was checked. Truncation (deleted newest blocks) and wholesale replacement by another self-consistent chain CANNOT be detected without a checkpoint you obtained independently.';
+const NO_CHECKPOINT_NOTE = 'No --checkpoint was given: only internal consistency was checked (the chain agrees with itself). Truncation or wholesale replacement (deleting the newest blocks, or swapping in another self-consistent chain) CANNOT be detected without a checkpoint you obtained independently.';
 
 function unprotectedText(n) {
   return `${n} block(s) after the checkpoint are not protected by it`;

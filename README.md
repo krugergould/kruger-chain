@@ -15,16 +15,30 @@ a CLI (`kruger`) and a small HTTP server. Zero dependencies, Node 20 or newer (C
   operator impossible, it makes them detectable (see [SECURITY.md](SECURITY.md)).
 - It is young software and has not had an independent security audit.
 
+## Install
+
+From a checkout, run `node bin/kruger.js ...`. Anywhere else (Node 20 or newer, no dependencies to install):
+
+```sh
+npm install -g github:krugergould/kruger-chain        # then: kruger --help
+npx github:krugergould/kruger-chain verify --data-dir ./data     # or run it once without installing
+```
+
+The examples below use `node bin/kruger.js`; with the global install, type `kruger` instead.
+
 ## 60-second quickstart
 
 ```sh
 # 1. create an author key (encrypted keystore); prints the actor id (public key)
 export KRUGER_PASSPHRASE='use a long passphrase'      # or omit it and be prompted
 node bin/kruger.js keygen --out alice.keystore        # -> {"actor":"<actorHex>"}
+node bin/kruger.js actor --keystore alice.keystore    # prints the actor id again, no passphrase needed
 
-# 2. run a server. The admin token comes from the environment only (16+ chars). The server refuses to start without
-#    an allowlist: name the actors that may append (--allow, repeatable, or KRUGER_ALLOWED_ACTORS=hex1,hex2).
+# 2. create the ledger once, then run a server. The admin token comes from the environment only (16+ chars). The
+#    server refuses to start without an allowlist (--allow, repeatable, or KRUGER_ALLOWED_ACTORS=hex1,hex2) and refuses
+#    a missing or empty --data-dir, so a mistyped path cannot silently start a new ledger.
 export KRUGER_ADMIN_TOKEN="$(node -e "console.log(require('crypto').randomBytes(24).toString('hex'))")"
+node bin/kruger.js init --data-dir ./data             # -> {"ledger":"<ledger id>", ...}
 node bin/kruger.js serve --data-dir ./data --port 8080 --allow <actorHex> &
 
 # 3. append a signed entry. The ledger id (genesis block hash) is fetched from GET /checkpoint and signed into the
@@ -32,25 +46,49 @@ node bin/kruger.js serve --data-dir ./data --port 8080 --allow <actorHex> &
 node bin/kruger.js append --keystore alice.keystore --type login \
   --data '{"user":"bob"}' --server http://127.0.0.1:8080
 
-# 4. seal pending entries into a block, then fetch an inclusion proof
+# 4. seal pending entries into a block, then fetch an inclusion proof (a proof exists only for SEALED entries: with
+#    --auto-seal-ms n you wait up to n ms, otherwise run seal; before that `proof` answers 404)
 node bin/kruger.js seal --server http://127.0.0.1:8080
 node bin/kruger.js proof --server http://127.0.0.1:8080 --id <entry id> --out proof.json
 
 # 5. save a checkpoint (publish it somewhere you do not control) and verify offline
 node bin/kruger.js checkpoint --server http://127.0.0.1:8080 --out checkpoint.json
 node bin/kruger.js verify-proof --proof proof.json --checkpoint checkpoint.json   # exit 0 only if valid AND anchored
-node bin/kruger.js verify --data-dir ./data --checkpoint checkpoint.json   # after stopping the server
+node bin/kruger.js verify --data-dir ./data --checkpoint checkpoint.json --require-head   # offline, on a copy or backup
+node bin/kruger.js audit  --data-dir ./data --checkpoint checkpoint.json --proof proof.json   # plain-language verdict
 ```
 
+The first entry of a new service key carries `"anomaly":{"flags":["new_actor"]}`: that is the advisory detector noticing a key it
+has not seen, not an error (flags and what to do with them: [docs/OPERATIONS.md](docs/OPERATIONS.md)).
 Output files are never overwritten (and symlinks are never followed) unless you pass `--force`.
+
+### Which command answers which question
+
+For a reviewer holding a copy of the data, a checkpoint and maybe a proof. (`audit` runs all of these at once.)
+
+| Question | Command | What it can and cannot say |
+| --- | --- | --- |
+| Is this data internally consistent (nothing edited, reordered, mis-signed)? | `kruger verify --data-dir D` | Yes or no. Says nothing about completeness or originality without a checkpoint. |
+| Was anything deleted from the end, or the whole chain swapped? | `kruger verify --data-dir D --checkpoint C --require-head` | Only relative to the checkpoint: blocks **after** it are unprotected (`coverage`, `blocksAfterCheckpoint`). |
+| Is the checkpoint for this ledger, and from whom? | `verify`/`audit --checkpoint C --checkpoint-signer <actorHex>` | Ledger binding and Ed25519 signature. A signature proves who, **not when**. |
+| Is this entry in the ledger, unaltered? | `kruger audit --data-dir D --checkpoint C --proof P --entry E` | Anchors the proof through the validated chain (older blocks too) and checks the entry is the one the proof commits to. |
+| Is this proof anchored or just self-consistent? | `kruger verify-proof --proof P --checkpoint C [--data-dir D] [--require-anchor]` | Without a checkpoint it is **never** anchored. |
+| Who wrote this entry? | `kruger audit --entry E ...` or `kruger hash-entry --entry E` | The actor **key**; mapping a key to a person is outside the tool. |
+| Can I read the encrypted payload? Why not? | `kruger audit --entry E --key-file K` or `kruger decrypt` | A wrong key and a wrong context cannot be told apart; a valid signature rules out tampering after signing. |
+| Was it recorded before date D? | none | Needs an independent timestamp of the checkpoint file (git tag, transparency log, OpenTimestamps); see [SECURITY.md](SECURITY.md). |
+| Is the server/data directory healthy? Can I restore it? | `kruger status`, `kruger backup`, `kruger backup --verify` | [docs/USAGE.md](docs/USAGE.md#backup) has the restore procedure. |
+
+Exit codes are the same for every command: 0 ok, 1 could not run, 2 a check failed, 3 inconclusive or partial (`audit`). The
+per-command table is in [docs/USAGE.md](docs/USAGE.md#exit-codes). Running a server (rate limits, logs, health, anomalies, runbook):
+[docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ### What a proof does and does not show
 
 - `verify-proof` **without** `--checkpoint` only shows the entry is committed to the proof's own block header. Anyone can
-  fabricate a self-consistent proof, so the output says `"anchored": false`.
-- A proof is **anchored** only against a checkpoint of that **exact block** (same index and hash).
-- To cover older blocks, pin a recent checkpoint and validate the chain from the data directory
-  (`kruger verify --checkpoint`): the hash chain then ties every older block to it.
+  fabricate a self-consistent proof, so the output says `"anchored": false` and warns on stderr (`--require-anchor` fails it).
+- A proof is **anchored** by a checkpoint of that **exact block** (same index and hash), or, for an older block, through the
+  validated chain: `kruger verify-proof --proof p.json --checkpoint cp.json --data-dir ./data`.
+- A checkpoint protects blocks only **up to its own index**. Blocks after it are reported as unprotected.
 
 No server needed? Run `node examples/quickstart.js` for the same flow using the library in-process.
 Full reference: [docs/USAGE.md](docs/USAGE.md).
@@ -146,15 +184,19 @@ See [examples/quickstart.js](examples/quickstart.js).
 
 - A single operator can rewrite the whole chain if no checkpoint was published before they did so. Publish
   checkpoints regularly to somewhere independent.
-- Tail truncation is only detectable against a pinned checkpoint; `kruger verify` alone cannot see it.
-- Inclusion proofs are anchored only by a checkpoint of their exact block; see "What a proof does and does not show".
+- Tail truncation is only detectable against a pinned checkpoint, and only up to that checkpoint; `kruger verify` alone cannot see
+  it, and a verify against an old checkpoint passes while newer blocks are missing (it says how many blocks are unprotected;
+  `--require-head` makes that an error).
+- Inclusion proofs are anchored by a checkpoint of their exact block or through the validated chain; see "What a proof does and does not show".
 - **Open registration is dangerous.** With no allowlist, anyone with a fresh key can append and fill the disk, and can
   flood the anomaly detector. `kruger serve` therefore refuses to start without `--allow` / `KRUGER_ALLOWED_ACTORS`
   unless you pass `--open-registration`. `--max-store-bytes` caps disk use (writes then fail with 507).
 - **Fails closed.** On startup the server validates the whole stored chain and refuses to run if `blocks.jsonl` is
-  corrupt. That needs manual repair or a restore from backup; see [SECURITY.md](SECURITY.md#recovering-from-a-corrupt-chain).
+  corrupt. That needs manual repair or a restore from backup (`kruger backup`, safe while the server runs); see
+  [SECURITY.md](SECURITY.md#recovering-from-a-corrupt-chain).
 - Timestamps are claimed by authors and only checked against the server clock within a skew window (default
-  5 minutes, `--skew-ms`). They are not trusted time. Use an external timestamping service for that.
+  5 minutes, `--skew-ms`). They are not trusted time. A signed checkpoint proves who issued it, not when; to show something
+  existed before a date, timestamp the checkpoint file independently (SECURITY.md).
 - Entries are append-only and permanent. There is no delete, so do not store data you may be required to erase
   (store it encrypted and destroy the key, or keep it off-ledger and store only its hash).
 - The server speaks plain HTTP and has no TLS: run it on loopback or behind a TLS reverse proxy.
@@ -174,6 +216,7 @@ npm test          # node --test, no dependencies to install
 ```
 
 Design notes: [docs/DESIGN.md](docs/DESIGN.md). Threat model and reporting: [SECURITY.md](SECURITY.md).
-Docker: see the [Dockerfile](Dockerfile); provide `KRUGER_ADMIN_TOKEN` and `KRUGER_ALLOWED_ACTORS` at run time, never at build
-time, and pin the base image by digest in production. The image runs under `tini` as PID 1.
+Docker: see the [Dockerfile](Dockerfile) (create the ledger once with `init`, then run); provide `KRUGER_ADMIN_TOKEN` and
+`KRUGER_ALLOWED_ACTORS` at run time, never at build time, and pin the base image by digest in production. The image runs under
+`tini` as PID 1. The container holds no author keys: the app host needs the keystore and passphrase.
 License: ISC, see [LICENSE](LICENSE).
