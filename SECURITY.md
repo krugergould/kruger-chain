@@ -4,7 +4,10 @@
 
 Given a checkpoint (block index and head hash) obtained from a source you trust, `kruger verify --checkpoint`
 detects the attacks below, and `kruger verify-proof --checkpoint` anchors a single inclusion proof to the checkpointed
-block. Read the next section before relying on proofs.
+block. Two limits matter more than any row in the table: **a checkpoint only protects blocks up to its own index** (the
+output reports `coverage` and the number of unprotected blocks after it), and **with no checkpoint nothing detects
+truncation or replacement**. `kruger audit` puts all of this into one plain-language verdict that is never "authentic"
+without a checkpoint. Read the next section before relying on proofs.
 
 | Attack | How it is detected |
 | --- | --- |
@@ -15,19 +18,40 @@ block. Read the next section before relying on proofs.
 | Replayed entries | Duplicate entry `id` is rejected on append and flagged by validation; timestamp must be within the skew window |
 | Cross-ledger replay (an entry signed for ledger A submitted to ledger B) | Every signed entry contains the `ledger` id, so the signature verifies on one ledger only (see "Ledger identity") |
 | Moving an encrypted payload to another entry | The ciphertext is authenticated with AAD `{ledger, id, actor, type, keyId}`; decryption fails in a different entry |
-| Chain truncation (dropping the newest blocks) | Only with a pinned checkpoint: the chain is shorter than the checkpoint index (`CHECKPOINT_TRUNCATED`) |
+| Chain truncation (dropping the newest blocks) | Only with a pinned checkpoint, and only for blocks **up to the checkpoint**: the chain is shorter than the checkpoint index (`CHECKPOINT_TRUNCATED`). Blocks sealed after your newest checkpoint can be dropped undetected; `verify` reports them as `blocksAfterCheckpoint` and `--require-head` makes that an error |
 | Rewriting history from some point on | Only with a pinned checkpoint at or after that point (`CHECKPOINT_MISMATCH`) |
 
 ### What a proof shows (and what it does not)
 
 - `Ledger.verifyProof` / `kruger verify-proof` **without** a checkpoint proves only internal consistency: the entry is
   committed to the Merkle root in the proof's own block header. Anyone can fabricate such a proof for a block that never
-  existed, so it carries no trust by itself (the CLI prints `"anchored": false`).
+  existed, so it carries no trust by itself (the CLI prints `"anchored": false` and a warning on stderr; use
+  `--require-anchor` to make that an error).
 - A proof is **anchored** only by a checkpoint of that exact block (same index and hash):
   `verifyProofAgainstCheckpoint` / `kruger verify-proof --checkpoint` returns exit 0 only when the proof is valid and
   anchored, and exit 2 otherwise.
-- To cover older blocks, pin a recent checkpoint and validate the chain (`kruger verify --checkpoint`): the hash chain
-  binds every older block to that checkpoint, so a proof whose block hash appears in the validated chain is anchored.
+- To cover older blocks use `kruger verify-proof --proof p.json --checkpoint cp.json --data-dir <dir>`: it validates the chain
+  against the checkpoint, and the hash chain binds every older block to that checkpoint, so a proof whose block hash equals the
+  block at that index in the validated chain is anchored. A proof for a block **after** the checkpoint is not.
+- A proof commits to an `entryHash`, not to a file. To tie it to the record you hold, recompute that hash with
+  `kruger hash-entry --entry file` (keep the signed entry: `kruger append --out`, also usable with `--server`) or run
+  `kruger audit --entry file --proof p.json`.
+
+### Checkpoints: coverage, signatures and "before date D"
+
+- **Coverage.** A checkpoint at block *i* protects blocks 0..*i*. A chain longer than that is `coverage: "partial"`; the extra blocks
+  are exactly as unprotected as with no checkpoint. Publish often, and use `--require-head` when you need "this is everything".
+- **Signed checkpoints.** `kruger checkpoint --keystore K` adds `signer` and `sig` (Ed25519 over the canonical
+  `{index, hash, ts, ledger}`); `verify`/`audit --checkpoint-signer <actorHex>` fail when the signature is missing or wrong. A
+  signature proves **who issued** the checkpoint. It does **not** prove **when**: the signer can sign any time, and `ts` is only the
+  head block's time.
+- **"Recorded before date D".** That claim needs an independent timestamp of the checkpoint file: a public git commit or tag (the
+  host's push time), a transparency log entry, or an OpenTimestamps proof. Block timestamps and author timestamps are claims by
+  the operator and authors; so is a signed checkpoint's `ts`. Without such a timestamp the honest answer is "before D only if you
+  trust when the checkpoint was published".
+- **Legacy checkpoints** without a `ledger` field are refused (`CHECKPOINT_LEGACY`), because they cannot be bound to a ledger;
+  `--allow-legacy-checkpoint` accepts them knowingly. A checkpoint of a different ledger reports `CHECKPOINT_LEDGER` and is never
+  described as evidence of rewriting.
 
 ### Ledger identity
 
@@ -48,13 +72,19 @@ acknowledged.
 
 1. Stop the server and keep a copy of the whole data directory as evidence. Do not edit the original.
 2. Run `kruger verify --data-dir <copy>` to see which block and error code is the first failure.
-3. Restore `blocks.jsonl` from the most recent backup. Check it with `kruger verify --data-dir <restored> --checkpoint <your latest published checkpoint>`.
+3. Restore from the most recent backup (take them with `kruger backup --data-dir <dir> --out <empty dir>`, which is safe while the
+   server runs; see docs/USAGE.md#backup). Check it with `kruger backup --verify <backup>`, copy it into an empty data directory, then run
+   `kruger verify --data-dir <restored> --checkpoint <your latest published checkpoint>`.
    A restore older than your checkpoint fails with `CHECKPOINT_TRUNCATED`; use a newer backup.
 4. Only if no good backup exists and the damage is limited to a torn final line (crash during write), an operator may
    truncate `blocks.jsonl` after the last good block. That loses every later block, and any pinned checkpoint at or past
    them will reject the result, so treat it as an incident and record it.
 5. Keep `pending.wal` and `pending.rejected`: valid pending entries are replayed on start, and refused ones are
-   quarantined, not dropped. Remove a stale `lock` file only after confirming no server process is running.
+   quarantined, not dropped. Entries that were in a lost block are gone from the WAL too, so the application must re-append them.
+   **A stale `lock` is recovered automatically** when its holder is dead (this includes `kill -9`, which is safe: acknowledged
+   entries are fsynced in the WAL first). Remove the lock file by hand only in the pid-reuse case, where the recorded pid now
+   belongs to an unrelated live process and the start fails with `locked by live process`; confirm no kruger server runs first
+   (see docs/OPERATIONS.md).
 6. Start the server with `--pin <checkpoint.json>` so it will not run on a history that contradicts your checkpoint.
 
 ## What it does not guarantee (threat model)
@@ -67,8 +97,10 @@ acknowledged.
   be recovered. Mitigation: encrypted keystores, strong passphrases, per-service keys, an allowlist
   (`--allow`) so only known actors are accepted, and rotation (see below).
 - **Compromise of the host.** An attacker who controls the server process can read the admin token, stop or
-  delay sealing, withhold entries, and read any key the host holds. They still cannot forge author signatures or
-  silently alter sealed history that is anchored in a published checkpoint.
+  delay sealing, withhold entries, and read any key the host holds. They cannot forge signatures for author keys they do
+  not hold, and cannot silently alter sealed history that is anchored in a published checkpoint. If the operator **also holds the
+  author keys** (typical when one service both writes and hosts the ledger), the first protection does not apply to that
+  service's entries: only checkpoints published elsewhere protect against them, and only up to the checkpoint.
 - **Denial of service and availability.** Rate limits, a body-size cap and `--max-store-bytes` exist, but this is not
   hardened against determined floods. Put it behind a reverse proxy. With **no allowlist, anyone can fill the disk** by
   appending entries under fresh keys, which is why `kruger serve` refuses to start without `--allow` /
@@ -115,7 +147,8 @@ disrupted by flooding it with fresh actor ids.
 
 ## Checkpoint anchoring guidance
 
-A checkpoint is `{ index, hash, ts }`. It is only worth something if kept where the operator cannot change it. Options,
+A checkpoint is `{ index, hash, ts, ledger }` (optionally `signer` and `sig`, see above). It is only worth something if kept where the
+operator cannot change it. Options,
 from simple to strong:
 
 1. **Signed git tag, daily:** `kruger checkpoint --server $URL --out cp.json`, commit it to a repository the operator
@@ -125,12 +158,29 @@ from simple to strong:
 3. **Public chain or transparency log:** publish the `hash` in a transaction or log entry.
 4. **Out-of-band copies:** email it to auditors, print it in a report, post it to a channel the operator cannot edit.
 
-A checkpoint from `GET /checkpoint` also carries the `ledger` id; `kruger verify` rejects a checkpoint of a different ledger.
+A checkpoint from `GET /checkpoint` carries the `ledger` id; `kruger verify` rejects a checkpoint of a different ledger and refuses
+one without a `ledger` field.
 Verify against the **latest** checkpoint you hold, offline, with `kruger verify --data-dir <copy> --checkpoint cp.json`
 (or run the server with `--pin cp.json` so it refuses to start on a history that contradicts it). Anchor at least as
 often as the amount of history you are unwilling to lose silently. Keep several, older ones as well: any single
-checkpoint covers everything up to its block through the hash chain, but an inclusion proof is anchored directly only
-for the checkpointed block itself.
+checkpoint covers everything up to its block through the hash chain; an inclusion proof is anchored directly only for the
+checkpointed block itself, and for older blocks through `verify-proof --data-dir`. Seal before you checkpoint (pending entries
+are not in any block), and name checkpoint files by date. A daily recipe to run from cron or a systemd timer on a machine other
+than the ledger host (a non-zero exit is your alert):
+
+```sh
+#!/bin/sh
+set -eu
+URL=http://ledger.internal:8080                     # KRUGER_ADMIN_TOKEN and KRUGER_PASSPHRASE come from the unit's environment, not this file
+OUT="checkpoints/cp-$(date -u +%Y-%m-%d).json"
+kruger seal --server "$URL"                          # no-op if nothing is pending (skip this line if the server auto-seals)
+kruger checkpoint --server "$URL" --keystore /etc/kruger/checkpoint-signer.keystore --out "$OUT"
+git add "$OUT" && git commit -m "checkpoint $(date -u +%F)" && git tag -s "checkpoint-$(date -u +%F)" -m "$(cat "$OUT")"
+git push --follow-tags                               # to a repository the ledger host cannot force-push to
+```
+
+(`checkpoint --out` refuses to overwrite, so a same-day rerun fails loudly instead of replacing a published file.) Runtime
+behaviour, rate limits, logs and anomaly flags: [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Reporting a vulnerability
 

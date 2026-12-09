@@ -4,7 +4,7 @@
 //   dir/pending.wal      one pending entry per line (write-ahead log)
 //   dir/pending.rejected quarantined pending entries (never applied), one JSON record per line
 //   dir/anomaly.json     detector snapshot (atomic temp + rename; not security critical)
-//   dir/lock             single-writer lock: JSON { pid, nonce, startedAt, host } (see FileStore#open)
+//   dir/lock             single-writer lock: JSON { pid, nonce, startedAt, host, pidStart? } (see FileStore#open)
 // Files are created 0600 and the directory 0700; data files are opened with O_NOFOLLOW, so a symlink planted in the
 // data dir is refused (ELOOP) instead of followed. Everything fails closed: a line that does not
 // parse is an error, never skipped. The only tolerated artifact is ONE truncated final line of
@@ -24,13 +24,41 @@ function storeError(code, message, extra) {
   return Object.assign(e, extra);
 }
 
+/**
+ * Reads /proc/<pid>/stat on Linux. Returns { state, start } (state: one letter, start: process start time in clock ticks since
+ * boot, as a string) or null if /proc is unavailable or the pid is not visible there. The command name may contain spaces and
+ * parentheses, so parsing starts after the LAST ')'.
+ */
+function procStat(pid) {
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const rest = raw.slice(raw.lastIndexOf(')') + 2).split(' ');
+    if (rest.length < 20 || !/^[A-Za-z]$/.test(rest[0]) || !/^\d+$/.test(rest[19])) return null;
+    return { state: rest[0], start: rest[19] };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Is the pid a running process? process.kill(pid, 0) succeeds for a ZOMBIE (killed, not yet reaped by its parent), which made a
+ * just-SIGKILLed server look alive. Where /proc is readable a zombie (Z) or dead (X) state counts as dead. Elsewhere (macOS,
+ * Windows, hidepid mounts) the kill(0) answer stands.
+ */
 function pidAlive(pid) {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (e) {
     return e.code === 'EPERM';
   }
+  const ps = procStat(pid);
+  return !(ps && (ps.state === 'Z' || ps.state === 'X' || ps.state === 'x'));
+}
+
+/** The start time token of a pid (Linux only), or undefined. Recorded in the lock to defeat pid reuse. */
+function pidStartToken(pid) {
+  const ps = procStat(pid);
+  return ps ? ps.start : undefined;
 }
 
 function fsyncDir(dir) {
@@ -76,7 +104,7 @@ function writeFileDurable(file, data) {
   }
 }
 
-/** Returns { pid, nonce, host } or null if unreadable. A legacy lock (plain pid) has no nonce and no host. */
+/** Returns { pid, nonce, host, pidStart? } or null if unreadable. A legacy lock (plain pid) has no nonce and no host. */
 function parseLock(raw) {
   const t = String(raw).trim();
   if (/^\d+$/.test(t)) { const pid = Number(t); return pid > 0 ? { pid, nonce: undefined, host: undefined } : null; }
@@ -90,6 +118,10 @@ function parseLock(raw) {
 function lockIsLive(info) {
   if (info.host !== undefined && info.host !== os.hostname()) return false; // another host / a previous container
   if (!pidAlive(info.pid)) return false;
+  if (typeof info.pidStart === 'string') {
+    const now = pidStartToken(info.pid);
+    if (now !== undefined && now !== info.pidStart) return false; // the pid was reused by a different process
+  }
   if (info.pid === process.pid) return info.nonce !== undefined && activeNonces.has(info.nonce);
   return true;
 }
@@ -143,12 +175,15 @@ class FileStore {
     this.anomalyPath = path.join(this.dir, 'anomaly.json');
     this.lockPath = path.join(this.dir, 'lock');
     this._locked = false;
+    this.reclaimed = null; // set by open() when it took over a stale lock: { pid, host, startedAt } of the dead holder
     this.nonce = crypto.randomBytes(16).toString('hex'); // identifies this instance (and incarnation) in the lock file
   }
 
   /**
    * Creates the directory (0700) and takes the single-writer lock. Throws STORE_LOCKED if another live holder owns it.
-   * The lock file is JSON { pid, nonce, startedAt, host }. A lock is LIVE only if its pid is alive AND the host matches
+   * The lock file is JSON { pid, nonce, startedAt, host, pidStart }. pidStart (additive; Linux only, older locks lack it) is the
+   * process start time from /proc/<pid>/stat. A lock is LIVE only if its pid is alive (a zombie is dead) AND, when both are
+   * known, the pid's start time still equals pidStart (a reused pid is a different process) AND the host matches
    * os.hostname() AND (pid !== process.pid OR its nonce belongs to a FileStore instance of this process that still holds it).
    * So a lock naming our own pid with an unknown nonce (a previous incarnation, e.g. node is PID 1 in every container) is stale.
    *
@@ -167,14 +202,18 @@ class FileStore {
    * AND a third races on the lock, guard exclusion can be violated for that instant: one remover can unlink the guard the other
    * just re-created (unlink cannot be made conditional on content). Even then the final linkSync of the lock is still atomic,
    * so acquisition by link never yields two holders of an EXISTING live lock; the only exposure is two reclaimers both
-   * unlinking a stale lock around one another's fresh link in that window. (2) A reused pid on the same host looks live
-   * (remove the lock by hand). (3) A crash between creating and unlinking a temp file can leave a `.lock-tmp-*` file; harmless.
+   * unlinking a stale lock around one another's fresh link in that window. (2) Pid reuse is detected via the recorded start
+   * time on Linux; on other platforms, and for locks written before pidStart existed, a reused pid on the same host still looks
+   * live (remove the lock by hand). (3) A crash between creating and unlinking a temp file can leave a `.lock-tmp-*` file; harmless.
    */
   open() {
     if (this._locked) return this;
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const host = os.hostname();
-    const tmp = writeTemp(this.dir, 'lock', JSON.stringify({ pid: process.pid, nonce: this.nonce, startedAt: new Date().toISOString(), host }));
+    const lockBody = { pid: process.pid, nonce: this.nonce, startedAt: new Date().toISOString(), host };
+    const pidStart = pidStartToken(process.pid);
+    if (pidStart !== undefined) lockBody.pidStart = pidStart;
+    const tmp = writeTemp(this.dir, 'lock', JSON.stringify(lockBody));
     let got = false;
     try {
       for (let attempt = 0; attempt < 200 && !got; attempt++) {
@@ -186,8 +225,9 @@ class FileStore {
         if (info === null) {
           throw storeError('STORE_LOCKED', `store lock file ${this.lockPath} is unreadable; remove it manually once you are sure no other process is using ${this.dir}`);
         }
-        if (lockIsLive(info)) throw storeError('STORE_LOCKED', `store ${this.dir} is locked by live process ${info.pid}`, { pid: info.pid });
+        if (lockIsLive(info)) throw storeError('STORE_LOCKED', `store ${this.dir} is locked by live process ${info.pid}; stop that process, or if you are certain no server is running delete ${this.lockPath}`, { pid: info.pid });
         got = this._reclaim(tmp, raw, host);
+        if (got) this.reclaimed = { pid: info.pid, host: info.host === undefined ? null : info.host, startedAt: typeof info.startedAt === 'string' ? info.startedAt : null };
       }
     } finally {
       try { fs.unlinkSync(tmp); } catch { /* best effort */ }
@@ -221,7 +261,7 @@ class FileStore {
       if (cur !== null) {
         const info = parseLock(cur);
         if (info === null) throw storeError('STORE_LOCKED', `store lock file ${this.lockPath} is unreadable; remove it manually once you are sure no other process is using ${this.dir}`);
-        if (lockIsLive(info)) throw storeError('STORE_LOCKED', `store ${this.dir} is locked by live process ${info.pid}`, { pid: info.pid });
+        if (lockIsLive(info)) throw storeError('STORE_LOCKED', `store ${this.dir} is locked by live process ${info.pid}; stop that process, or if you are certain no server is running delete ${this.lockPath}`, { pid: info.pid });
         if (cur !== judged) return false; // changed under us (and is stale again): re-judge on the next pass
         try { fs.unlinkSync(this.lockPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
       }
@@ -397,4 +437,4 @@ class FileStore {
   }
 }
 
-module.exports = { FileStore, serializeRecord };
+module.exports = { FileStore, serializeRecord, pidAlive, pidStartToken };

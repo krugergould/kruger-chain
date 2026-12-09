@@ -86,7 +86,12 @@ test('happy path end to end', () => harness({}, async ({ call, svc }) => {
   assert.strictEqual((await call('GET', '/blocks/99')).status, 404);
   assert.strictEqual((await call('GET', '/blocks/x')).status, 400);
   const h = await call('GET', '/health');
-  assert.deepStrictEqual(h.body, { status: 'ok', ledger: svc.ledger.id, allowlist: false });
+  const { version, uptimeSeconds, pending, head, ...legacy } = h.body; // new fields are additive; the original three are unchanged
+  assert.deepStrictEqual(legacy, { status: 'ok', ledger: svc.ledger.id, allowlist: false });
+  assert.strictEqual(version, require('../package.json').version);
+  assert.ok(Number.isInteger(uptimeSeconds) && uptimeSeconds >= 0);
+  assert.strictEqual(pending, 0);
+  assert.deepStrictEqual(head, { index: 1 });
   assert.strictEqual(svc.ledger.pending.length, 0);
 }));
 
@@ -192,19 +197,19 @@ test('per-actor rate limit: 429 with Retry-After', () => harness({ rateLimit: { 
 
 test('per-IP rate limit: 429', () => harness({ rateLimit: { perIp: 4, perActor: 100 } }, async ({ call }) => {
   const s = [];
-  for (let i = 0; i < 6; i++) s.push((await call('GET', '/health')).status);
+  for (let i = 0; i < 6; i++) s.push((await call('GET', '/checkpoint')).status);
   assert.deepStrictEqual(s, [200, 200, 200, 200, 429, 429]);
 }));
 
 test('trustProxy uses the X-Forwarded-For hop; ignored otherwise', async () => {
   await harness({ rateLimit: { perIp: 2 } }, async ({ call }) => {
     const s = [];
-    for (let i = 0; i < 4; i++) s.push((await call('GET', '/health', { headers: { 'X-Forwarded-For': `10.0.0.${i}` } })).status);
+    for (let i = 0; i < 4; i++) s.push((await call('GET', '/checkpoint', { headers: { 'X-Forwarded-For': `10.0.0.${i}` } })).status);
     assert.deepStrictEqual(s, [200, 200, 429, 429]); // spoofed header does not dodge the limit
   });
   await harness({ rateLimit: { perIp: 2 }, trustProxy: true }, async ({ call }) => {
     const s = [];
-    for (let i = 0; i < 4; i++) s.push((await call('GET', '/health', { headers: { 'X-Forwarded-For': `10.0.0.${i % 2}` } })).status);
+    for (let i = 0; i < 4; i++) s.push((await call('GET', '/checkpoint', { headers: { 'X-Forwarded-For': `10.0.0.${i % 2}` } })).status);
     assert.deepStrictEqual(s, [200, 200, 200, 200]);
   });
 });
@@ -396,9 +401,9 @@ test('F5: ten bad admin tokens do not lock out the VALID token from the same IP'
 
 test('F5: the valid admin token is not throttled by the per-IP limiter either', () => harness({ rateLimit: { perIp: 2 } }, async ({ call }) => {
   for (let i = 0; i < 6; i++) assert.strictEqual((await call('GET', '/anomalies', { headers: AUTH })).status, 200);
-  assert.strictEqual((await call('GET', '/health')).status, 200);
-  assert.strictEqual((await call('GET', '/health')).status, 200);
-  assert.strictEqual((await call('GET', '/health')).status, 429);
+  assert.strictEqual((await call('GET', '/checkpoint')).status, 200);
+  assert.strictEqual((await call('GET', '/checkpoint')).status, 200);
+  assert.strictEqual((await call('GET', '/checkpoint')).status, 429);
 }));
 
 test('F6: eviction attack: 20000 distinct keys cannot reset a blocked key', () => {
@@ -435,9 +440,9 @@ test('F6: IPv6 is keyed by /64, IPv4-mapped by its IPv4', () => {
 
 test('F6: an attacker rotating addresses inside one /64 shares one counter (trustProxy)', () => harness({ rateLimit: { perIp: 2 }, trustProxy: true }, async ({ call }) => {
   const s = [];
-  for (let i = 1; i <= 4; i++) s.push((await call('GET', '/health', { headers: { 'X-Forwarded-For': `2001:db8:0:1::${i}` } })).status);
+  for (let i = 1; i <= 4; i++) s.push((await call('GET', '/checkpoint', { headers: { 'X-Forwarded-For': `2001:db8:0:1::${i}` } })).status);
   assert.deepStrictEqual(s, [200, 200, 429, 429]);
-  assert.strictEqual((await call('GET', '/health', { headers: { 'X-Forwarded-For': '2001:db8:0:2::1' } })).status, 200); // another /64
+  assert.strictEqual((await call('GET', '/checkpoint', { headers: { 'X-Forwarded-For': '2001:db8:0:2::1' } })).status, 200); // another /64
 }));
 
 test('F6: global appends cap stops random-actor flooding that evades per-actor limits', () => harness({ rateLimit: { global: 3, perActor: 100, perIp: 1000 } }, async ({ call, svc }) => {
@@ -459,12 +464,12 @@ test('F6: global cap defaults to 600 per window', () => harness({ rateLimit: { p
 test('trustProxy=false ignores X-Forwarded-For entirely; trustProxy=true uses the LAST hop', async () => {
   await harness({ rateLimit: { perIp: 2 } }, async ({ call }) => {
     const s = [];
-    for (let i = 0; i < 4; i++) s.push((await call('GET', '/health', { headers: { 'X-Forwarded-For': `203.0.113.${i}, 198.51.100.${i}` } })).status);
+    for (let i = 0; i < 4; i++) s.push((await call('GET', '/checkpoint', { headers: { 'X-Forwarded-For': `203.0.113.${i}, 198.51.100.${i}` } })).status);
     assert.deepStrictEqual(s, [200, 200, 429, 429]);
   });
   await harness({ rateLimit: { perIp: 2 }, trustProxy: true }, async ({ call }) => {
     const s = [];
-    for (let i = 0; i < 4; i++) s.push((await call('GET', '/health', { headers: { 'X-Forwarded-For': `203.0.113.${i}, 198.51.100.7` } })).status);
+    for (let i = 0; i < 4; i++) s.push((await call('GET', '/checkpoint', { headers: { 'X-Forwarded-For': `203.0.113.${i}, 198.51.100.7` } })).status);
     assert.deepStrictEqual(s, [200, 200, 429, 429]); // client-supplied first hops cannot dodge the limit
   });
 });
@@ -602,3 +607,158 @@ test('entry for another ledger or without a ledger field: 400 wrong_ledger', () 
   assert.strictEqual((await call('POST', '/entries', { body: rest })).status, 400);
   assert.strictEqual((await call('POST', '/entries', { body: { ...entryFor(kp), extra: 1 } })).body.error.code, 'unknown_field');
 }));
+
+// ---- operability: rate limit scopes, /health exemption, logging, flag visibility ----
+test('/health is exempt from the per-IP limiter but has its own cap; junk 400/404s still count against perIp', () => harness({ rateLimit: { perIp: 3, health: 5, perActor: 1000, global: 1000 } }, async ({ call }) => {
+  for (let i = 0; i < 4; i++) assert.strictEqual((await call('GET', '/health')).status, 200); // old code: 429 from the 4th (shared budget)
+  const nopes = [];
+  for (let i = 0; i < 3; i++) nopes.push((await call('GET', '/nope')).status);
+  assert.deepStrictEqual(nopes, [404, 404, 404]); // junk requests spend the per-IP budget on purpose
+  const r = await call('GET', '/checkpoint');
+  assert.strictEqual(r.status, 429);
+  assert.strictEqual(r.body.scope, 'ip');
+  assert.strictEqual((await call('GET', '/health')).status, 200); // 5th health call: still inside its own cap
+  const h = await call('GET', '/health');
+  assert.strictEqual(h.status, 429); // 6th: the separate health cap holds
+  assert.strictEqual(h.body.scope, 'ip');
+  assert.ok(Number(h.headers['retry-after']) >= 1);
+}));
+
+test('429 responses carry Retry-After and { error, retryAfterSeconds, scope } for ip, actor, global and verify', async () => {
+  const check = (r, scope) => {
+    assert.strictEqual(r.status, 429);
+    const ra = Number(r.headers['retry-after']);
+    assert.ok(ra >= 1 && ra <= 60, `Retry-After ${r.headers['retry-after']}`);
+    assert.strictEqual(r.body.retryAfterSeconds, ra);
+    assert.strictEqual(r.body.scope, scope);
+    assert.strictEqual(r.body.error.code, 'rate_limited');
+    assert.match(r.body.error.message, /retry in \d+s/);
+  };
+  await harness({ rateLimit: { perIp: 2 } }, async ({ call }) => {
+    await call('GET', '/checkpoint'); await call('GET', '/checkpoint');
+    check(await call('GET', '/checkpoint'), 'ip');
+  });
+  await harness({ rateLimit: { perActor: 1, perIp: 1000 } }, async ({ call }) => {
+    const kp = generateKeyPair();
+    assert.strictEqual((await call('POST', '/entries', { body: entryFor(kp) })).status, 201);
+    check(await call('POST', '/entries', { body: entryFor(kp) }), 'actor');
+  });
+  await harness({ rateLimit: { global: 1, perIp: 1000 } }, async ({ call }) => {
+    assert.strictEqual((await call('POST', '/entries', { body: entryFor(generateKeyPair()) })).status, 201);
+    check(await call('POST', '/entries', { body: entryFor(generateKeyPair()) }), 'global');
+  });
+  await harness({ rateLimit: { verify: 1, perIp: 1000 } }, async ({ call }) => {
+    assert.strictEqual((await call('GET', '/verify')).status, 200);
+    check(await call('GET', '/verify'), 'verify');
+  });
+});
+
+test('effectiveConfig(): limits and caps in force, no secrets', () => harness({ allowedActors: ['a'.repeat(64), 'b'.repeat(64)], autoSealMs: 0, maxBodyBytes: 1234, rateLimit: { perIp: 7, health: 9 } }, async ({ svc }) => {
+  const c = svc.effectiveConfig();
+  assert.deepStrictEqual(c.rateLimit, { windowMs: 60000, perIp: 7, perActor: 60, global: 600, verify: 6, healthPerIp: 9, adminFailures: 10 });
+  assert.strictEqual(c.maxBodyBytes, 1234);
+  assert.strictEqual(c.skewMs, 300000);
+  assert.strictEqual(c.maxStoreBytes, 1024 ** 3);
+  assert.strictEqual(c.trustProxy, false);
+  assert.strictEqual(c.allowlistSize, 2);
+  assert.strictEqual(c.autoSealMs, 0);
+  assert.strictEqual(c.flagFirstSeenAllowlisted, false);
+  assert.ok(!JSON.stringify(c).includes(TOKEN));
+  assert.ok(!JSON.stringify(c).includes('a'.repeat(64)));
+}));
+
+test('/anomalies serves flagDescriptions for every flag the detector can raise', () => harness({}, async ({ call }) => {
+  const r = await call('GET', '/anomalies', { headers: AUTH });
+  assert.strictEqual(r.status, 200);
+  for (const f of ['new_actor', 'new_type', 'size_outlier', 'timing_outlier', 'burst', 'off_hours', 'invalid_entry']) {
+    assert.strictEqual(typeof r.body.flagDescriptions[f], 'string', f);
+    assert.ok(r.body.flagDescriptions[f].length > 10);
+  }
+}));
+
+test('allowlisted actor: first entry has no new_actor, but the actor IS recorded as known (a new type is flagged next)', () => {
+  const kp = generateKeyPair();
+  return harness({ allowedActors: [kp.publicKey] }, async ({ call }) => {
+    const first = await call('POST', '/entries', { body: entryFor(kp, { type: 'a' }) });
+    assert.strictEqual(first.status, 201);
+    assert.strictEqual(first.body.anomaly, undefined);
+    const second = await call('POST', '/entries', { body: entryFor(kp, { type: 'b' }) });
+    assert.deepStrictEqual(second.body.anomaly.flags, ['new_type']); // old code: first entry carried new_actor
+    assert.strictEqual((await call('GET', '/anomalies', { headers: AUTH })).body.anomalies.every((a) => !a.flags.includes('new_actor')), true);
+  });
+});
+
+test('flagFirstSeenAllowlisted: true restores new_actor for allowlisted actors; without an allowlist new_actor is always flagged', async () => {
+  const kp = generateKeyPair();
+  await harness({ allowedActors: [kp.publicKey], flagFirstSeenAllowlisted: true }, async ({ call }) => {
+    const r = await call('POST', '/entries', { body: entryFor(kp) });
+    assert.deepStrictEqual(r.body.anomaly.flags, ['new_actor']);
+    assert.strictEqual(r.body.anomaly.score, 0.6);
+  });
+  await harness({}, async ({ call }) => {
+    const r = await call('POST', '/entries', { body: entryFor(generateKeyPair()) });
+    assert.deepStrictEqual(r.body.anomaly.flags, ['new_actor']);
+  });
+});
+
+test('logging: a full scenario writes JSON lines and never a token, payload, raw path or full IP', async () => {
+  const CANARY_TOKEN = 'CANARY-ADMIN-TOKEN-0123456789abcdef';
+  const CANARY_PAYLOAD = 'CANARY-PAYLOAD-SECRET-xyz';
+  const CANARY_PATH = 'CANARY-PATH-SEGMENT';
+  const CANARY_WRONG = 'CANARY-WRONG-BEARER-token';
+  const lines = [];
+  const kp = generateKeyPair();
+  const auth = { Authorization: `Bearer ${CANARY_TOKEN}` };
+  await harness({ adminToken: CANARY_TOKEN, logLevel: 'info', logSink: (l) => lines.push(l), allowedActors: [kp.publicKey], rateLimit: { perActor: 2, perIp: 1000 } }, async ({ call, svc }) => {
+    const pay = (type) => entryFor(kp, { type, payload: { enc: false, data: { secret: CANARY_PAYLOAD } } });
+    assert.strictEqual((await call('POST', '/entries', { body: pay('a') })).status, 201);
+    assert.strictEqual((await call('POST', '/entries', { body: pay('b') })).status, 201); // new_type => anomaly line
+    assert.strictEqual((await call('POST', '/entries', { body: pay('c') })).status, 429); // actor limit => rate_limited line
+    assert.strictEqual((await call('POST', '/seal', { headers: auth })).status, 200);
+    assert.strictEqual((await call('POST', '/seal', { headers: { Authorization: `Bearer ${CANARY_WRONG}` } })).status, 401);
+    assert.strictEqual((await call('GET', `/entries/${CANARY_PATH}/proof?x=${CANARY_PATH}`)).status, 404);
+    assert.strictEqual((await call('GET', `/${CANARY_PATH}`)).status, 404);
+    assert.strictEqual((await call('GET', '/anomalies', { headers: auth })).status, 200);
+    assert.ok(svc.effectiveConfig());
+  });
+  const text = lines.join('');
+  for (const c of [CANARY_TOKEN, CANARY_PAYLOAD, CANARY_PATH, CANARY_WRONG, '127.0.0.1']) assert.ok(!text.includes(c), `log leaked ${c}`);
+  const evs = lines.map((l) => { assert.ok(l.endsWith('\n') && !l.slice(0, -1).includes('\n')); return JSON.parse(l); });
+  for (const e of evs) assert.ok(e.ts && e.level && e.event);
+  const by = (n) => evs.filter((e) => e.event === n);
+  assert.ok(by('server_start').length === 1 && by('server_start')[0].config.rateLimit.perActor === 2 && by('server_start')[0].ledger.length === 64);
+  assert.ok(!JSON.stringify(by('server_start')).includes(CANARY_TOKEN));
+  assert.deepStrictEqual(by('seal').map((e) => [e.index, e.entries]), [[1, 2]]);
+  assert.deepStrictEqual(by('rate_limited').map((e) => [e.scope, e.route]), [['actor', '/entries']]);
+  assert.ok(by('anomaly').some((e) => e.flags.includes('new_type') && typeof e.entryId === 'string' && !('payload' in e)));
+  const reqs = by('request');
+  assert.ok(reqs.length >= 8);
+  assert.ok(reqs.every((r) => r.ip === '127.0.0.0/24' && typeof r.ms === 'number' && typeof r.status === 'number' && typeof r.route === 'string'));
+  assert.deepStrictEqual(reqs.map((r) => r.route).filter((r) => r.includes('proof') || r === 'unmatched'), ['/entries/:id/proof', 'unmatched']);
+});
+
+test('logging: warn level logs only warnings and errors; silent (the default) logs nothing', async () => {
+  const warn = []; const quiet = [];
+  await harness({ logLevel: 'warn', logSink: (l) => warn.push(JSON.parse(l)) }, async ({ call, svc }) => {
+    await call('POST', '/entries', { body: entryFor(generateKeyPair()) });
+    svc.store.appendPending = () => { throw new Error('EIO'); };
+    await call('POST', '/entries', { body: entryFor(generateKeyPair()) }); // -> degraded
+    await call('POST', '/entries', { body: entryFor(generateKeyPair()) });
+  });
+  assert.ok(warn.length >= 1 && warn.every((e) => e.level === 'warn' || e.level === 'error'));
+  assert.deepStrictEqual(warn.filter((e) => e.event === 'state_degraded').map((e) => e.where), ['append']); // once, on the transition
+  await harness({ logSink: (l) => quiet.push(l) }, async ({ call }) => { await call('GET', '/health'); });
+  assert.deepStrictEqual(quiet, []);
+});
+
+test('logging: full-disk transition is logged once as storage_full', () => {
+  const lines = [];
+  return harness({ maxStoreBytes: 2500, logLevel: 'info', logSink: (l) => lines.push(JSON.parse(l)), rateLimit: { perActor: 1000, global: 1000 } }, async ({ call }) => {
+    const kp = generateKeyPair();
+    let status; let n = 0;
+    do { status = (await call('POST', '/entries', { body: entryFor(kp) })).status; n++; } while (status === 201 && n < 50);
+    assert.strictEqual(status, 507);
+    await call('GET', '/health');
+    assert.strictEqual(lines.filter((e) => e.event === 'storage_full').length, 1);
+  });
+});

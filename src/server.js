@@ -5,6 +5,9 @@ const http = require('node:http');
 const net = require('node:net');
 const crypto = require('node:crypto');
 const { Ledger, assertEntryLimits } = require('./ledger');
+const { WEIGHTS } = require('./anomaly');
+
+const VERSION = (() => { try { return String(require('../package.json').version); } catch { return 'unknown'; } })(); // read once, at load
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const MAX_ID_LEN = 128;
@@ -13,6 +16,55 @@ const ADMIN_FAIL_LIMIT = 10;
 const DEFAULT_GLOBAL_APPENDS = 600;
 const DEFAULT_VERIFY_PER_IP = 6;
 const DEFAULT_MAX_STORE_BYTES = 1024 ** 3; // 1 GiB
+const DEFAULT_HEALTH_PER_IP = 600;
+const DEFAULT_SKEW_MS = 5 * 60 * 1000;
+
+/** One sentence per anomaly flag, served by GET /anomalies (docs/OPERATIONS.md has the long form). */
+const FLAG_DESCRIPTIONS = Object.freeze({
+  new_actor: 'The first entry ever seen from this actor key (not raised for an allowlisted actor unless flagFirstSeenAllowlisted is set).',
+  new_type: 'The first entry of this event type from an actor that already has history.',
+  size_outlier: 'The payload size is far outside this actor\'s (or this type\'s) usual size.',
+  timing_outlier: 'The gap since this actor\'s previous entry is far outside its usual cadence (much faster or much slower).',
+  burst: 'Far more entries from this actor inside the burst window than its usual rate.',
+  off_hours: 'The entry arrived in a UTC hour of day in which this actor has almost never been active.',
+  invalid_entry: 'The detector could not read the entry (missing actor or unreadable fields); advisory only.',
+});
+
+// ---- structured logging: one JSON line per event, never request bodies, tokens, payloads or full client addresses ----
+const LEVEL_RANK = { error: 1, warn: 2, info: 3 };
+const CONFIG_LEVEL = { silent: 0, warn: 2, info: 3 };
+
+/**
+ * createLogger({ sink, level }) -> { level, enabled(lvl), error|warn|info(event, fields) }.
+ * level: 'silent' (default; nothing), 'warn' (warnings and errors), 'info' (everything). sink: a function(line) or an object with
+ * write(line) (default process.stderr). A line is JSON { ts, level, event, ...fields } plus a newline. A failing sink is ignored.
+ */
+function createLogger({ sink, level = 'silent' } = {}) {
+  if (!Object.prototype.hasOwnProperty.call(CONFIG_LEVEL, level)) throw new Error(`logLevel must be one of silent, warn, info (got ${JSON.stringify(level)})`);
+  const thr = CONFIG_LEVEL[level];
+  const out = (line) => {
+    try {
+      if (typeof sink === 'function') sink(line);
+      else if (sink && typeof sink.write === 'function') sink.write(line);
+      else process.stderr.write(line);
+    } catch { /* logging must never break the service */ }
+  };
+  const emit = (lvl, event, fields) => {
+    if (LEVEL_RANK[lvl] > thr) return;
+    out(`${JSON.stringify({ ts: new Date().toISOString(), level: lvl, event, ...fields })}\n`);
+  };
+  return { level, enabled: (lvl) => LEVEL_RANK[lvl] <= thr,
+    error: (e, f) => emit('error', e, f), warn: (e, f) => emit('warn', e, f), info: (e, f) => emit('info', e, f) };
+}
+
+/** Limiter key -> a coarse, loggable prefix: IPv4 as a.b.c.0/24, IPv6 as its /64. Never the full address. */
+function ipPrefix(key) {
+  const k = String(key);
+  const v4 = /^(\d+\.\d+\.\d+)\.\d+$/.exec(k);
+  if (v4) return `${v4[1]}.0/24`;
+  if (k.startsWith('v6/64:')) return `${k.slice(6)}::/64`;
+  return 'unknown';
+}
 
 // Per-store service state, shared by createServer and sealAndPersist:
 //   failure: Error|null  persistence failed, memory and disk may disagree => degraded, writes refused (503)
@@ -20,8 +72,17 @@ const DEFAULT_MAX_STORE_BYTES = 1024 ** 3; // 1 GiB
 const states = new WeakMap();
 function stateOf(ledger, store) {
   let st = states.get(store);
-  if (!st) { st = { failure: null, durable: ledger.blocks.length }; states.set(store, st); }
+  if (!st) { st = { failure: null, durable: ledger.blocks.length, logger: null }; states.set(store, st); }
   return st;
+}
+
+/** Routes the service's log events (seal, degraded) for this ledger/store pair to a logger. */
+function attachLogger(ledger, store, logger) { stateOf(ledger, store).logger = logger; }
+
+/** Marks the store failed (writes refused with 503) and logs the transition once. */
+function markFailed(st, e, where) {
+  if (!st.failure && st.logger) st.logger.error('state_degraded', { where, code: (e && e.code) || null, message: String((e && e.message) || e).slice(0, 300) });
+  st.failure = e;
 }
 
 /**
@@ -39,9 +100,10 @@ function sealAndPersist(ledger, store, now) {
     st.durable = block.index + 1; // on disk (fsynced) from here on
     store.rewritePendingAfterSeal(block.entries.map((e) => e.id));
   } catch (e) {
-    st.failure = e;
+    markFailed(st, e, 'seal');
     throw e;
   }
+  if (st.logger) st.logger.info('seal', { index: block.index, entries: block.entries.length });
   return block;
 }
 
@@ -150,7 +212,12 @@ function classifyRejection(e) {
 }
 
 class HttpError extends Error {
-  constructor(status, code, message, headers) { super(message); this.status = status; this.code = code; this.headers = headers; }
+  constructor(status, code, message, headers, extra) { super(message); this.status = status; this.code = code; this.headers = headers; this.extra = extra; }
+}
+
+/** 429 with Retry-After and a body carrying retryAfterSeconds and the limiter scope (ip | actor | global | verify). */
+function rateLimited(scope, wait, message) {
+  return new HttpError(429, 'rate_limited', `${message}; retry in ${wait}s`, { 'Retry-After': String(wait) }, { retryAfterSeconds: wait, scope });
 }
 
 /**
@@ -158,12 +225,14 @@ class HttpError extends Error {
  *   createServer throws unless a non-empty allowedActors is given; the CLI enforces it), maxBodyBytes (65536),
  *   maxStoreBytes (default 1 GiB, 0 = unlimited; writes get 507 and /health shows 'full'),
  *   rateLimit { windowMs (60000), perIp (120), perActor (60), global (600 appends per window over ALL actors),
- *               verify (6 GET /verify per IP per window) },
+ *               verify (6 GET /verify per IP per window), health (600 GET /health per IP per window; /health is exempt from perIp) },
  *   trustProxy (default false: X-Forwarded-For is IGNORED entirely; true: the LAST hop, the one our own proxy appended, is
  *               the client address), rateClock (tests).
+ * flagFirstSeenAllowlisted (default false): with an allowlist, the first entry of an allowlisted actor does not carry new_actor.
+ * logSink / logLevel ('silent' default | 'warn' | 'info'), or pass a prepared `logger` (createLogger) as an option.
  * A request that presents the valid admin token is never rate limited or locked out by failed-token counters.
  */
-function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
+function createServer({ ledger, store, detector, anomalyLog, config, logger, onAnomaly } = {}) {
   const cfg = config || {};
   if (typeof cfg.adminToken !== 'string' || cfg.adminToken.length < 16) {
     throw new Error('createServer: config.adminToken is required and must be at least 16 characters');
@@ -185,8 +254,13 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
   const adminFailLimiter = new RateLimiter(windowMs, ADMIN_FAIL_LIMIT, MAX_TRACKED_KEYS, clock); // separate bounded structure
   const verifyLimiter = new RateLimiter(windowMs, rl.verify > 0 ? rl.verify : DEFAULT_VERIFY_PER_IP, MAX_TRACKED_KEYS, clock);
   const globalLimiter = new RateLimiter(windowMs, rl.global > 0 ? rl.global : DEFAULT_GLOBAL_APPENDS, 1, clock);
+  const healthLimiter = new RateLimiter(windowMs, rl.health > 0 ? rl.health : DEFAULT_HEALTH_PER_IP, MAX_TRACKED_KEYS, clock);
   const trustProxy = cfg.trustProxy === true;
+  const flagFirstSeenAllowlisted = cfg.flagFirstSeenAllowlisted === true;
+  const log = logger || createLogger({ sink: cfg.logSink, level: cfg.logLevel });
+  const startedAt = Date.now();
   const st = stateOf(ledger, store);
+  if (!st.logger) st.logger = log;
   const stats = { verifyComputations: 0 };
 
   function clientIp(req) {
@@ -205,11 +279,29 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
   const durableHead = () => ledger.blocks[st.durable - 1];
 
   let needBytes = 0; // size of the last write refused for lack of quota: 'full' until that much room exists again
+  let lastFull = false;
   function isFull(extra = 0) {
     if (maxStoreBytes === 0 || typeof store.usedBytes !== 'function') return false;
-    const full = store.usedBytes() + Math.max(extra, needBytes) > maxStoreBytes;
+    const used = store.usedBytes();
+    const full = used + Math.max(extra, needBytes) > maxStoreBytes;
     if (!full && extra === 0) needBytes = 0;
+    if (full !== lastFull) { lastFull = full; log[full ? 'warn' : 'info'](full ? 'storage_full' : 'storage_recovered', { usedBytes: used, maxStoreBytes }); }
     return full;
+  }
+
+  /** Effective settings (no secrets): what the limits and caps in force actually are. */
+  function effectiveConfig() {
+    return {
+      rateLimit: { windowMs, perIp: ipLimiter.max, perActor: actorLimiter.max, global: globalLimiter.max, verify: verifyLimiter.max, healthPerIp: healthLimiter.max, adminFailures: ADMIN_FAIL_LIMIT },
+      maxBodyBytes: maxBody,
+      skewMs: cfg.skewMs !== undefined ? cfg.skewMs : (ledger._skewMs !== undefined ? ledger._skewMs : DEFAULT_SKEW_MS),
+      maxStoreBytes,
+      trustProxy,
+      allowlistSize: allowed ? allowed.size : 0,
+      autoSealMs: cfg.autoSealMs > 0 ? cfg.autoSealMs : 0,
+      flagFirstSeenAllowlisted,
+      logLevel: log.level,
+    };
   }
 
   function send(res, status, body, extra) {
@@ -235,9 +327,9 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
   function requireAdmin(req, c) {
     if (c.admin) return;
     const wait = adminFailLimiter.blocked(c.ip);
-    if (wait) throw new HttpError(429, 'rate_limited', 'too many failed authentication attempts', { 'Retry-After': String(wait) });
+    if (wait) throw rateLimited('ip', wait, 'too many failed authentication attempts');
     adminFailLimiter.hit(c.ip);
-    throw new HttpError(401, 'unauthorized', 'admin token required', { 'WWW-Authenticate': 'Bearer' });
+    throw new HttpError(401, 'unauthorized', 'admin token missing or incorrect', { 'WWW-Authenticate': 'Bearer' });
   }
 
   function readBody(req, res) {
@@ -292,9 +384,9 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
     if (allowed && !allowed.has(entry.actor)) throw new HttpError(403, 'actor_not_allowed', 'actor is not on the allowlist');
     // global cap first: random-actor floods must not mint per-actor keys beyond it (no-allowlist deployments)
     const gwait = globalLimiter.hit('all');
-    if (gwait) throw new HttpError(429, 'rate_limited', 'global append rate limit exceeded', { 'Retry-After': String(gwait) });
+    if (gwait) throw rateLimited('global', gwait, 'global append rate limit exceeded');
     const wait = actorLimiter.hit(entry.actor);
-    if (wait) throw new HttpError(429, 'rate_limited', 'actor rate limit exceeded', { 'Retry-After': String(wait) });
+    if (wait) throw rateLimited('actor', wait, 'actor rate limit exceeded');
     // an entry that cannot be serialised is rejected HERE, never after it reached the ledger, and never as a storage failure
     let line;
     try { line = JSON.stringify(entry); } catch { throw new HttpError(400, 'ENTRY_LIMITS', 'entry cannot be serialised'); }
@@ -309,15 +401,24 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
     }
     const out = { id: entry.id, entryHash };
     if (detector) {
-      const result = detector.observe(entry);
+      let result = detector.observe(entry); // observing also records the actor as known
+      if (!flagFirstSeenAllowlisted && allowed && result && Array.isArray(result.flags) && result.flags.includes('new_actor')) {
+        // an allowlisted actor's first entry is expected, not suspicious: drop only that flag and divide its weight out of the score
+        const keep = (1 - result.score) / (1 - WEIGHTS.new_actor);
+        result = { score: Math.max(0, Math.round((1 - keep) * 1e6) / 1e6), flags: result.flags.filter((f) => f !== 'new_actor') };
+      }
       if (anomalyLog) anomalyLog.record(entry, result);
-      if (result && Array.isArray(result.flags) && result.flags.length) out.anomaly = { score: result.score, flags: result.flags };
+      if (result && Array.isArray(result.flags) && result.flags.length) {
+        out.anomaly = { score: result.score, flags: result.flags };
+        log.info('anomaly', { entryId: entry.id, score: result.score, flags: result.flags });
+        if (typeof onAnomaly === 'function') { try { onAnomaly(); } catch { /* advisory */ } }
+      }
     }
     try {
       store.appendPending(entry); // durable BEFORE we acknowledge
     } catch (e) {
       if (e && e.code === 'RECORD_UNSERIALIZABLE') throw new HttpError(400, 'ENTRY_LIMITS', 'entry cannot be serialised');
-      st.failure = e;
+      markFailed(st, e, 'append');
       throw new HttpError(503, 'storage_failure', 'could not persist entry');
     }
     send(res, 201, out);
@@ -350,9 +451,9 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
   }
 
   const routes = [
-    { re: /^\/entries$/, methods: { POST: postEntry } },
+    { name: '/entries', re: /^\/entries$/, methods: { POST: postEntry } },
     {
-      re: /^\/seal$/,
+      name: '/seal', re: /^\/seal$/,
       methods: {
         POST: (req, res, c) => {
           requireAdmin(req, c);
@@ -371,7 +472,7 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
       },
     },
     {
-      re: /^\/blocks$/,
+      name: '/blocks', re: /^\/blocks$/,
       methods: {
         GET: (req, res, c) => {
           const blocks = durableBlocks();
@@ -384,7 +485,7 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
       },
     },
     {
-      re: /^\/blocks\/([^/]+)$/,
+      name: '/blocks/:index', re: /^\/blocks\/([^/]+)$/,
       methods: {
         GET: (req, res, c) => {
           if (!/^\d{1,9}$/.test(c.m[1])) throw new HttpError(400, 'bad_parameter', 'block index must be a non-negative integer');
@@ -396,7 +497,7 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
       },
     },
     {
-      re: /^\/entries\/([^/]+)\/proof$/,
+      name: '/entries/:id/proof', re: /^\/entries\/([^/]+)\/proof$/,
       methods: {
         GET: (req, res, c) => {
           let id;
@@ -409,19 +510,19 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
       },
     },
     {
-      re: /^\/verify$/,
+      name: '/verify', re: /^\/verify$/,
       methods: {
         GET: async (req, res, c) => {
           if (!c.admin) {
             const w = verifyLimiter.hit(c.ip);
-            if (w) throw new HttpError(429, 'rate_limited', 'verify rate limit exceeded', { 'Retry-After': String(w) });
+            if (w) throw rateLimited('verify', w, 'verify rate limit exceeded');
           }
           send(res, 200, await validateCached());
         },
       },
     },
     {
-      re: /^\/checkpoint$/,
+      name: '/checkpoint', re: /^\/checkpoint$/,
       methods: {
         GET: (req, res) => {
           const h = durableHead();
@@ -430,53 +531,82 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
       },
     },
     {
-      re: /^\/health$/,
+      name: '/health', re: /^\/health$/,
       methods: {
         GET: (req, res) => {
           const status = st.failure ? 'degraded' : isFull() ? 'full' : 'ok';
-          send(res, status === 'ok' ? 200 : status === 'full' ? 507 : 503, { status, ledger: ledger.id, allowlist: allowed !== null });
+          // unauthenticated and cheap (no fs access except the size stat): nothing here is secret
+          send(res, status === 'ok' ? 200 : status === 'full' ? 507 : 503, {
+            status, ledger: ledger.id, allowlist: allowed !== null,
+            version: VERSION, uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000), pending: ledger.pending.length, head: { index: durableHead().index },
+          });
         },
       },
     },
     {
-      re: /^\/anomalies$/,
+      name: '/anomalies', re: /^\/anomalies$/,
       methods: {
         GET: (req, res, c) => {
           requireAdmin(req, c);
           const limit = intParam(c.params, 'limit', 100, 1, 1000);
-          send(res, 200, { anomalies: anomalyLog ? anomalyLog.list(limit) : [] });
+          send(res, 200, { anomalies: anomalyLog ? anomalyLog.list(limit) : [], flagDescriptions: FLAG_DESCRIPTIONS });
         },
       },
     },
   ];
 
-  async function handle(req, res) {
+  async function handle(req, res, meta) {
     const ip = clientIp(req);
+    meta.ip = ip;
     const admin = hasValidAdminToken(req); // checked first: the valid token is never throttled or locked out
-    if (!admin) {
-      const wait = ipLimiter.hit(ip);
-      if (wait) throw new HttpError(429, 'rate_limited', 'rate limit exceeded', { 'Retry-After': String(wait) });
-    }
     // origin-form only: "//x/entries" (or "/\x/entries") would otherwise be parsed as host x and routed as /entries
     const target = typeof req.url === 'string' ? req.url : '';
-    if (target === '/' || !/^\/[^/\\]/.test(target)) throw new HttpError(400, 'bad_request', 'malformed request target');
-    const q = target.indexOf('?');
-    const pathname = q === -1 ? target : target.slice(0, q);
-    const params = new URLSearchParams(q === -1 ? '' : target.slice(q + 1));
-    for (const r of routes) {
-      const m = r.re.exec(pathname);
-      if (!m) continue;
-      const fn = Object.prototype.hasOwnProperty.call(r.methods, req.method) ? r.methods[req.method] : null;
-      if (!fn) throw new HttpError(405, 'method_not_allowed', 'method not allowed', { Allow: Object.keys(r.methods).join(', ') });
-      return fn(req, res, { ip, admin, params, m });
+    const wellFormed = !(target === '/' || !/^\/[^/\\]/.test(target));
+    let pathname = '';
+    let params = null;
+    let hit = null;
+    if (wellFormed) {
+      const q = target.indexOf('?');
+      pathname = q === -1 ? target : target.slice(0, q);
+      params = new URLSearchParams(q === -1 ? '' : target.slice(q + 1));
+      for (const r of routes) { const m = r.re.exec(pathname); if (m) { hit = { r, m }; break; } }
     }
-    throw new HttpError(404, 'not_found', 'no such route');
+    meta.route = hit ? hit.r.name : wellFormed ? 'unmatched' : 'malformed';
+    if (!admin) {
+      // GET /health has its own generous per-IP cap so a probe is not starved by (or used to starve) real traffic.
+      // Every other request, including ones that end in 400/404, counts against perIp on purpose: junk floods must not be free.
+      if (hit && hit.r.name === '/health' && req.method === 'GET') {
+        const hw = healthLimiter.hit(ip);
+        if (hw) throw rateLimited('ip', hw, 'health check rate limit exceeded');
+      } else {
+        const wait = ipLimiter.hit(ip);
+        if (wait) throw rateLimited('ip', wait, 'rate limit exceeded');
+      }
+    }
+    if (!wellFormed) throw new HttpError(400, 'bad_request', 'malformed request target');
+    if (!hit) throw new HttpError(404, 'not_found', 'no such route');
+    const fn = Object.prototype.hasOwnProperty.call(hit.r.methods, req.method) ? hit.r.methods[req.method] : null;
+    if (!fn) throw new HttpError(405, 'method_not_allowed', 'method not allowed', { Allow: Object.keys(hit.r.methods).join(', ') });
+    return fn(req, res, { ip, admin, params, m: hit.m });
   }
 
   const server = http.createServer((req, res) => {
-    handle(req, res).catch((e) => {
+    const t0 = process.hrtime.bigint();
+    const meta = { route: 'unmatched', ip: null };
+    if (log.enabled('info')) {
+      // one summary line per request: method, route TEMPLATE (never the raw path), status, duration, /24 or /64 prefix. No bodies, headers or tokens.
+      res.on('close', () => {
+        log.info('request', { method: String(req.method).slice(0, 10), route: meta.route, status: res.statusCode, ms: Math.round(Number(process.hrtime.bigint() - t0) / 1e5) / 10,
+          ip: meta.ip === null ? 'unknown' : ipPrefix(meta.ip), ...(res.writableFinished ? {} : { aborted: true }) });
+      });
+    }
+    handle(req, res, meta).catch((e) => {
       if (res.headersSent) { res.destroy(); return; }
-      if (e instanceof HttpError) return send(res, e.status, { error: { code: e.code, message: e.message } }, e.headers);
+      if (e instanceof HttpError) {
+        if (e.status === 429 && e.extra && e.extra.scope) log.info('rate_limited', { scope: e.extra.scope, route: meta.route, retryAfterSeconds: e.extra.retryAfterSeconds, ip: meta.ip === null ? 'unknown' : ipPrefix(meta.ip) });
+        return send(res, e.status, { error: { code: e.code, message: e.message }, ...e.extra }, e.headers);
+      }
+      log.error('internal_error', { route: meta.route, code: (e && e.code) || null }); // no message: it could echo input
       send(res, 500, { error: { code: 'internal_error', message: 'internal server error' } }); // never leak details
     });
   });
@@ -490,7 +620,8 @@ function createServer({ ledger, store, detector, anomalyLog, config } = {}) {
     else socket.destroy();
   });
   server.stats = stats; // { verifyComputations } for tests/ops
+  server.effectiveConfig = effectiveConfig;
   return server;
 }
 
-module.exports = { createServer, sealAndPersist, RateLimiter, normalizeIp };
+module.exports = { createServer, sealAndPersist, attachLogger, createLogger, ipPrefix, FLAG_DESCRIPTIONS, RateLimiter, normalizeIp };
