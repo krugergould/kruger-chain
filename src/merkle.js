@@ -46,22 +46,70 @@ function merkleProof(hashes, index) {
   return proof;
 }
 
-/** Never throws; false on malformed input. */
+function fold(hash, steps, root) {
+  let cur = leafHash(hash);
+  for (const step of steps) {
+    const sib = Buffer.from(step.hash, 'hex');
+    cur = step.position === 'left' ? nodeHash(sib, cur) : nodeHash(cur, sib);
+  }
+  return cur.toString('hex') === root;
+}
+
+/** Strict: hash/root must be 64 lowercase hex, steps exactly { hash, position }. Never throws; false on malformed input. */
 function verifyMerkleProof(hash, proof, root) {
   try {
-    if (typeof hash !== 'string' || !HEX64.test(hash) || !Array.isArray(proof) || typeof root !== 'string') return false;
-    let cur = leafHash(hash);
+    if (typeof hash !== 'string' || !HEX64.test(hash) || !Array.isArray(proof) || typeof root !== 'string' || !HEX64.test(root)) return false;
+    if (proof.length > 64) return false;
     for (const step of proof) {
-      if (!step || typeof step.hash !== 'string' || !HEX64.test(step.hash)) return false;
-      const sib = Buffer.from(step.hash, 'hex');
-      if (step.position === 'left') cur = nodeHash(sib, cur);
-      else if (step.position === 'right') cur = nodeHash(cur, sib);
-      else return false;
+      if (!step || typeof step !== 'object' || typeof step.hash !== 'string' || !HEX64.test(step.hash)) return false;
+      if (step.position !== 'left' && step.position !== 'right') return false;
     }
-    return cur.toString('hex') === root;
+    return fold(hash, proof, root);
   } catch {
     return false;
   }
 }
 
-module.exports = { merkleRoot, merkleProof, verifyMerkleProof };
+/** Sibling positions (leaf to root) implied by a leaf index in a tree of treeSize leaves (odd nodes are promoted, no step). */
+function expectedPositions(leafIndex, treeSize) {
+  const out = [];
+  let i = leafIndex;
+  let n = treeSize;
+  while (n > 1) {
+    if (i % 2 === 1) out.push('left');
+    else if (i + 1 < n) out.push('right');
+    i = Math.floor(i / 2);
+    n = Math.ceil(n / 2);
+  }
+  return out;
+}
+
+/**
+ * Like verifyMerkleProof but the path SHAPE is derived from (leafIndex, treeSize), never trusted from the proof:
+ * the proof length must equal the depth of that leaf, and every sibling position must match. A proof therefore cannot be
+ * replayed for another index or another tree size. Steps may be hex strings or { hash, position }. Never throws.
+ */
+function verifyMerkleProofAt(hash, proof, root, leafIndex, treeSize) {
+  try {
+    if (typeof hash !== 'string' || !HEX64.test(hash) || typeof root !== 'string' || !HEX64.test(root) || !Array.isArray(proof)) return false;
+    if (!Number.isSafeInteger(leafIndex) || !Number.isSafeInteger(treeSize) || treeSize < 1 || leafIndex < 0 || leafIndex >= treeSize) return false;
+    const pos = expectedPositions(leafIndex, treeSize);
+    if (proof.length !== pos.length) return false;
+    const steps = [];
+    for (let k = 0; k < pos.length; k++) {
+      const st = proof[k];
+      if (typeof st === 'string') {
+        if (!HEX64.test(st)) return false;
+        steps.push({ hash: st, position: pos[k] });
+      } else if (st && typeof st === 'object' && !Array.isArray(st)) {
+        if (typeof st.hash !== 'string' || !HEX64.test(st.hash) || st.position !== pos[k]) return false;
+        steps.push({ hash: st.hash, position: pos[k] });
+      } else return false;
+    }
+    return fold(hash, steps, root);
+  } catch {
+    return false;
+  }
+}
+
+module.exports = { merkleRoot, merkleProof, verifyMerkleProof, verifyMerkleProofAt, expectedPositions };

@@ -32,3 +32,13 @@ test('-0 normalised, unicode escaped by JSON rules', () => {
 test('sha256Hex known vector', () => {
   assert.strictEqual(sha256Hex(''), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
 });
+test('depth guard: nesting beyond 64 throws a RangeError with the path, never overflows the stack', () => {
+  const nest = (d, obj) => { let v = 0; for (let i = 0; i < d; i++) v = obj ? { k: v } : [v]; return v; };
+  assert.doesNotThrow(() => canonicalize(nest(64)));
+  for (const d of [65, 100, 3400, 100000]) {
+    for (const obj of [false, true]) {
+      assert.throws(() => canonicalize(nest(d, obj)), (e) => e instanceof RangeError && e.code === 'CANONICAL_DEPTH' && /depth exceeds 64 at /.test(e.message));
+    }
+  }
+  assert.throws(() => canonicalize({ a: { b: nest(70) } }), /at \.a\.b/);
+});
