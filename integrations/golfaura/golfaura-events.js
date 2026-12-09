@@ -344,7 +344,7 @@ export function recordSafely(ctx, fn, { onError, queue } = {}) {
     try {
       return { ok: true, result: await fn() };
     } catch (error) {
-      if (queue && error && error.retryable !== false && error.prepared) {
+      if (queue && error && error.retryable === true && error.prepared) {
         try { await queue.push(error.prepared); } catch (qe) { report(qe); }
       }
       report(error);
@@ -375,7 +375,7 @@ export async function drainQueue({ queue, client, onError, max = 100 }) {
       await client.submit(item);
       out.submitted++;
     } catch (e) {
-      if (e && e.retryable !== false) {
+      if (e && e.retryable === true) {
         try { await queue.push(item); out.requeued++; } catch (qe) { report(qe); }
       } else {
         out.dropped++;
