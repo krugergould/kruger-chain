@@ -7,6 +7,13 @@
   "bin": {
     "kruger": "bin/kruger.js"
   },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=20"
   },

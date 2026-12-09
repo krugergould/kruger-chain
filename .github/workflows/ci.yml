@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Test
+        run: npm test
+      - name: Check published package contents
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
+          node - "$RUNNER_TEMP/pack.json" <<'NODE'
+          const files = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'))[0].files.map((f) => f.path);
+          console.log(files.join('\n'));
+          const allowed = /^(bin\/|src\/|package\.json$|README\.md$|SECURITY\.md$|LICENSE$)/;
+          const forbidden = /(^|\/)(data|test|examples|\.github|\.git|node_modules)(\/|$)|\.(key|pem|keystore|jsonl|wal|env)$|keystore|(^|\/)\.env/i;
+          const bad = files.filter((f) => !allowed.test(f) || forbidden.test(f));
+          if (bad.length) { console.error('Unexpected files in package:\n' + bad.join('\n')); process.exit(1); }
+          console.log('package contents OK (' + files.length + ' files)');
+          NODE
