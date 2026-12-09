@@ -1,0 +1,23 @@
+.git
+.github
+.gitignore
+node_modules
+npm-debug.log*
+# never ship data, keys or secrets into an image
+data
+**/data
+*.keystore
+*.keystore.json
+keystore*
+*.key
+*.pem
+.env
+.env.*
+# not needed at runtime
+test
+docs
+examples
+*.md
+Dockerfile
+.dockerignore
+coverage
