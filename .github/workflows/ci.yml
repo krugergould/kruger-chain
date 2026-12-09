@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+# Actions are pinned to major version tags, NOT commit SHAs: full SHAs could not be verified when this file was written and an
+# invented SHA is worse than a tag. For stronger supply-chain protection, replace each `uses:` with the full commit SHA of the
+# release you have reviewed (keep the tag in a trailing comment) and let Dependabot keep them current.
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -27,6 +30,7 @@ jobs:
           node - "$RUNNER_TEMP/pack.json" <<'NODE'
           const files = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'))[0].files.map((f) => f.path);
           console.log(files.join('\n'));
+          if (!files.includes('LICENSE')) { console.error('LICENSE is missing from the package'); process.exit(1); }
           const allowed = /^(bin\/|src\/|package\.json$|README\.md$|SECURITY\.md$|LICENSE$)/;
           const forbidden = /(^|\/)(data|test|examples|\.github|\.git|node_modules)(\/|$)|\.(key|pem|keystore|jsonl|wal|env)$|keystore|(^|\/)\.env/i;
           const bad = files.filter((f) => !allowed.test(f) || forbidden.test(f));

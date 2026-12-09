@@ -2,6 +2,7 @@
   "name": "kruger-chain",
   "version": "0.2.0",
   "description": "Tamper-evident audit ledger: signed entries, Merkle-sealed hash-chained blocks, optional encrypted payloads, zero dependencies.",
+  "author": "krugergould",
   "type": "commonjs",
   "main": "src/ledger.js",
   "bin": {
